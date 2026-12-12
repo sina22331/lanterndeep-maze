@@ -1,0 +1,2087 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lanterndeep — The Sunken Maze</title>
+<style>
+  html, body {
+    margin: 0; padding: 0; height: 100%;
+    background: #07141c;
+    overflow: hidden;
+    font-family: Georgia, "Palatino Linotype", "Book Antiqua", serif;
+  }
+  #stage {
+    position: fixed; inset: 0;
+    display: flex; align-items: center; justify-content: center;
+    background:
+      radial-gradient(1100px 620px at 50% 30%, #12303c 0%, #0a1f2a 55%, #051118 100%);
+  }
+  canvas {
+    display: block;
+    width: min(100vw, calc(100vh * 16 / 9));
+    height: min(100vh, calc(100vw * 9 / 16));
+    box-shadow: 0 24px 80px rgba(0,0,0,.65), 0 0 0 1px rgba(232,184,106,.18);
+    border-radius: 6px;
+    cursor: default;
+    touch-action: none;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+</style>
+</head>
+<body>
+<div id="stage"><canvas id="game" width="1280" height="720"></canvas></div>
+<script>
+"use strict";
+/* =====================================================================
+   LANTERNDEEP — The Sunken Maze
+   A cozy top-down maze expedition. You are the lantern-keeper: relight
+   the three shrines of each depth, gather runes and brass keys, fill
+   your parchment map as you walk, and slip out through the glowing
+   gate. Your lantern oil is gentle pressure only — braziers and
+   shrines refill it, and the dark never ends your run.
+   Everything is drawn and sounded procedurally; no assets, no network.
+   ===================================================================== */
+
+const W = 1280, H = 720;
+const canvas = document.getElementById("game");
+const ctx = canvas.getContext("2d");
+
+/* ---------------- deterministic randomness ---------------- */
+// mulberry32: tiny seeded PRNG so every maze is reproducible from its seed.
+function mulberry32(seed) {
+  let a = seed >>> 0;
+  return function () {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+// Stable 0..1 hash for per-tile decoration (same every frame, no flicker).
+function hash2(x, y, salt) {
+  let h = Math.imul(x + 1, 374761393) ^ Math.imul(y + 1, 668265263) ^ Math.imul(salt + 7, 2246822519);
+  h = Math.imul(h ^ (h >>> 13), 1274126177);
+  return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+}
+const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+const lerp = (a, b, t) => a + (b - a) * t;
+const dist2 = (ax, ay, bx, by) => (ax - bx) * (ax - bx) + (ay - by) * (ay - by);
+function fmtTime(sec) {
+  sec = Math.max(0, Math.floor(sec));
+  const m = Math.floor(sec / 60), s = sec % 60;
+  return String(m).padStart(2, "0") + ":" + String(s).padStart(2, "0");
+}
+const key2 = (x, y) => x + "," + y;
+
+/* ---------------- palette & type ---------------- */
+const PAL = {
+  ink: "#0a1a22", deep: "#0d2631", deep2: "#123240",
+  teal: "#1d5a5e", tealLit: "#2b7a76", hedge: "#17453f", hedgeTop: "#22665a",
+  hedgeHi: "#2f8a72", stone: "#3d5a63", stoneHi: "#5d828c",
+  floorA: "#17333d", floorB: "#1a3a42", floorC: "#14303a",
+  amber: "#e8b86a", amberLit: "#ffd98f", ember: "#ff9d4d",
+  parchment: "#e9d9ae", parchmentDim: "#cdbb8a", parchmentInk: "#4a3a22",
+  cream: "#f4ead2", muted: "#9fb8b4", faint: "#6e8b8d",
+  rune: "#7fe3d0", rose: "#e58aa5", violet: "#b79ae8",
+};
+const SERIF = 'Georgia, "Palatino Linotype", "Book Antiqua", serif';
+const SANS = '"Segoe UI", system-ui, -apple-system, "Helvetica Neue", sans-serif';
+
+/* ---------------- depths & shrine lore ---------------- */
+const DEPTHS = [
+  { name: "Depth I",   title: "The Hedge Court",     cols: 19, rows: 13, shrines: 3, runes: 8,  keys: 2, par: 210 },
+  { name: "Depth II",  title: "The Sunken Cloister", cols: 23, rows: 15, shrines: 3, runes: 10, keys: 2, par: 300 },
+  { name: "Depth III", title: "The Lantern Deep",    cols: 27, rows: 17, shrines: 4, runes: 12, keys: 3, par: 420 },
+];
+const SHRINE_KINDS = [
+  { kind: "Ember", glyph: "flame", color: "#ffab52", blessing: "Ember Blessing — lantern oil surges +40" },
+  { kind: "Tide",  glyph: "wave",  color: "#5fd4c4", blessing: "Tide Blessing — your light reveals farther" },
+  { kind: "Star",  glyph: "star",  color: "#c9b3ff", blessing: "Star Blessing — +150 score, compass stays true" },
+  { kind: "Rose",  glyph: "rose",  color: "#f0a3bc", blessing: "Rose Blessing — runes are worth double" },
+];
+const SHRINE_NAMES = [
+  "Shrine of Embers", "Shrine of Tides", "Shrine of Stars", "Shrine of Roses",
+  "Shrine of First Light", "Shrine of the Low Moon", "Shrine of Quiet Bells",
+  "Shrine of Warm Rain", "Shrine of the Ninth Step",
+];
+const DIFFS = [
+  { id: "calm",     label: "Calm",     sizeDelta: -2, oilDrain: 0.22, note: "smaller maze · slow oil" },
+  { id: "standard", label: "Standard", sizeDelta: 0,  oilDrain: 0.38, note: "the keeper's usual round" },
+  { id: "deep",     label: "Deep",     sizeDelta: 3,  oilDrain: 0.55, note: "larger maze · thirsty lantern" },
+];
+
+/* ---------------- maze generation ---------------- */
+// Recursive-backtracker maze with braiding (some dead ends opened into
+// loops) so there is rarely a single forced corridor — gates can then
+// guard shortcuts without ever locking the run.
+function generateMaze(cols, rows, rng) {
+  const cells = [];
+  for (let y = 0; y < rows; y++) {
+    const row = [];
+    for (let x = 0; x < cols; x++) row.push({ x, y, n: true, e: true, s: true, w: true, seen: false });
+    cells.push(row);
+  }
+  const stack = [cells[0][0]];
+  cells[0][0].seen = true;
+  const dirs = [
+    { dx: 0, dy: -1, wall: "n", opp: "s" },
+    { dx: 1, dy: 0, wall: "e", opp: "w" },
+    { dx: 0, dy: 1, wall: "s", opp: "n" },
+    { dx: -1, dy: 0, wall: "w", opp: "e" },
+  ];
+  while (stack.length) {
+    const cur = stack[stack.length - 1];
+    const options = dirs.filter(d => {
+      const nx = cur.x + d.dx, ny = cur.y + d.dy;
+      return nx >= 0 && ny >= 0 && nx < cols && ny < rows && !cells[ny][nx].seen;
+    });
+    if (!options.length) { stack.pop(); continue; }
+    const d = options[Math.floor(rng() * options.length)];
+    const nxt = cells[cur.y + d.dy][cur.x + d.dx];
+    cur[d.wall] = false; nxt[d.opp] = false;
+    nxt.seen = true;
+    stack.push(nxt);
+  }
+  // Braid: open a wall at ~55% of dead ends to weave loops through.
+  for (let y = 0; y < rows; y++) for (let x = 0; x < cols; x++) {
+    const c = cells[y][x];
+    const open = dirs.filter(d => !c[d.wall]).length;
+    if (open === 1 && rng() < 0.55) {
+      const closed = dirs.filter(d => c[d.wall] && x + d.dx >= 0 && y + d.dy >= 0 && x + d.dx < cols && y + d.dy < rows);
+      if (closed.length) {
+        const d = closed[Math.floor(rng() * closed.length)];
+        c[d.wall] = false; cells[y + d.dy][x + d.dx][d.opp] = false;
+      }
+    }
+  }
+  return cells;
+}
+function openNeighbours(cells, cols, rows, x, y, blockedEdges) {
+  const c = cells[y][x], out = [];
+  const tryDir = (dx, dy, wall) => {
+    if (c[wall]) return;
+    const nx = x + dx, ny = y + dy;
+    if (nx < 0 || ny < 0 || nx >= cols || ny >= rows) return;
+    if (blockedEdges && blockedEdges.has(edgeKey(x, y, nx, ny))) return;
+    out.push({ x: nx, y: ny });
+  };
+  tryDir(0, -1, "n"); tryDir(1, 0, "e"); tryDir(0, 1, "s"); tryDir(-1, 0, "w");
+  return out;
+}
+function edgeKey(ax, ay, bx, by) {
+  return (ax < bx || (ax === bx && ay < by)) ? ax + "," + ay + ">" + bx + "," + by
+                                            : bx + "," + by + ">" + ax + "," + ay;
+}
+// Breadth-first distances (and parents) from a cell — used for placing
+// the exit, shrines and treasure where a real walk is required.
+function bfsField(cells, cols, rows, sx, sy, blockedEdges) {
+  const dist = new Map(), parent = new Map();
+  const queue = [{ x: sx, y: sy }];
+  dist.set(key2(sx, sy), 0);
+  for (let i = 0; i < queue.length; i++) {
+    const cur = queue[i], d = dist.get(key2(cur.x, cur.y));
+    for (const nb of openNeighbours(cells, cols, rows, cur.x, cur.y, blockedEdges)) {
+      const k = key2(nb.x, nb.y);
+      if (!dist.has(k)) { dist.set(k, d + 1); parent.set(k, cur); queue.push(nb); }
+    }
+  }
+  return { dist, parent };
+}
+function pathFromParents(parent, sx, sy, tx, ty) {
+  const path = [{ x: tx, y: ty }];
+  let cur = { x: tx, y: ty }, guard = 0;
+  while (!(cur.x === sx && cur.y === sy) && guard++ < 10000) {
+    cur = parent.get(key2(cur.x, cur.y));
+    if (!cur) return null;
+    path.push(cur);
+  }
+  return path.reverse();
+}
+// A* over maze cells for click-to-walk; gates count as passable only
+// when open or when the keeper carries a brass key.
+function findPath(run, sx, sy, tx, ty) {
+  const { cells, cols, rows } = run;
+  const open = new Map(), came = new Map(), gScore = new Map();
+  const h = (x, y) => Math.abs(x - tx) + Math.abs(y - ty);
+  const startK = key2(sx, sy);
+  gScore.set(startK, 0);
+  open.set(startK, { x: sx, y: sy, f: h(sx, sy) });
+  const passable = (ax, ay, bx, by) => {
+    const gate = run.gateByEdge.get(edgeKey(ax, ay, bx, by));
+    return !gate || gate.open || run.keysHeld > 0;
+  };
+  let guard = 0;
+  while (open.size && guard++ < 20000) {
+    let bestK = null, best = null;
+    for (const [k, v] of open) if (!best || v.f < best.f) { best = v; bestK = k; }
+    if (best.x === tx && best.y === ty) {
+      const path = [{ x: tx, y: ty }];
+      let k = bestK;
+      while (came.has(k)) { const p = came.get(k); path.push({ x: p.x, y: p.y }); k = key2(p.x, p.y); }
+      return path.reverse();
+    }
+    open.delete(bestK);
+    const g = gScore.get(bestK);
+    for (const nb of openNeighbours(cells, cols, rows, best.x, best.y, null)) {
+      if (!passable(best.x, best.y, nb.x, nb.y)) continue;
+      const nk = key2(nb.x, nb.y), ng = g + 1;
+      if (ng < (gScore.get(nk) ?? Infinity)) {
+        gScore.set(nk, ng);
+        came.set(nk, { x: best.x, y: best.y });
+        open.set(nk, { x: nb.x, y: nb.y, f: ng + h(nb.x, nb.y) });
+      }
+    }
+  }
+  return null;
+}
+/* ---------------- run setup ---------------- */
+function depthConfig(depth) {
+  if (depth <= DEPTHS.length) return DEPTHS[depth - 1];
+  const extra = depth - DEPTHS.length;
+  return {
+    name: "Depth " + ["IV", "V", "VI", "VII", "VIII", "IX", "X"][Math.min(extra - 1, 6)] + (extra > 7 ? "+" : ""),
+    title: "The Endless Descent",
+    cols: Math.min(31, 27 + extra * 2), rows: Math.min(19, 17 + extra),
+    shrines: 4, runes: 12, keys: 3, par: 420 + extra * 60,
+  };
+}
+function newRun(depth, seed, diffIndex) {
+  const cfg = depthConfig(depth);
+  const diff = DIFFS[diffIndex];
+  const cols = Math.max(13, cfg.cols + diff.sizeDelta);
+  const rows = Math.max(9, cfg.rows + Math.round(diff.sizeDelta * 0.6));
+  const rng = mulberry32(seed);
+  const cells = generateMaze(cols, rows, rng);
+  const start = { x: 0, y: rows - 1 };
+  const field = bfsField(cells, cols, rows, start.x, start.y, null);
+  let maxDist = 0;
+  for (const d of field.dist.values()) maxDist = Math.max(maxDist, d);
+  // Exit: a far cell, biased to the upper-right so the walk crosses the maze.
+  let exit = { x: cols - 2, y: 1 }, exitScore = -1;
+  for (let y = 1; y < rows - 1; y++) for (let x = 1; x < cols - 1; x++) {
+    const d = field.dist.get(key2(x, y)) || 0;
+    const score = d + (x / cols) * maxDist * 0.22 + ((rows - y) / rows) * maxDist * 0.18;
+    if (score > exitScore) { exitScore = score; exit = { x, y }; }
+  }
+  const taken = new Set([key2(start.x, start.y), key2(exit.x, exit.y)]);
+  const farCells = [];
+  for (let y = 0; y < rows; y++) for (let x = 0; x < cols; x++) {
+    const d = field.dist.get(key2(x, y)) || 0;
+    if (d > maxDist * 0.34 && x > 0 && y > 0 && x < cols - 1 && y < rows - 1 && !taken.has(key2(x, y))) farCells.push({ x, y, d });
+  }
+  // Shrines: greedy farthest-point spread by true walking distance
+  // (BFS fields from the start, the exit and each placed shrine), so
+  // every shrine is its own expedition rather than a cluster.
+  const shrines = [];
+  const anchorFields = [field, bfsField(cells, cols, rows, exit.x, exit.y, null)];
+  for (let i = 0; i < cfg.shrines; i++) {
+    let best = null, bestScore = -1;
+    for (const c of farCells) {
+      if (taken.has(key2(c.x, c.y))) continue;
+      let nearest = Infinity;
+      for (const f of anchorFields) nearest = Math.min(nearest, f.dist.get(key2(c.x, c.y)) ?? 999);
+      const score = nearest * 2 + c.d * 0.3 + rng() * 3;
+      if (score > bestScore) { bestScore = score; best = c; }
+    }
+    if (!best) break;
+    const kind = SHRINE_KINDS[i % SHRINE_KINDS.length];
+    shrines.push({
+      x: best.x, y: best.y, lit: false, kind,
+      name: SHRINE_NAMES[(depth * 3 + i * 2) % SHRINE_NAMES.length] === SHRINE_NAMES[i]
+        ? SHRINE_NAMES[i] : SHRINE_NAMES[i % SHRINE_NAMES.length],
+      pulse: rng() * Math.PI * 2,
+    });
+    taken.add(key2(best.x, best.y));
+    anchorFields.push(bfsField(cells, cols, rows, best.x, best.y, null));
+  }
+  const scatter = (count, minFrac) => {
+    const pool = [];
+    for (let y = 0; y < rows; y++) for (let x = 0; x < cols; x++) {
+      const d = field.dist.get(key2(x, y)) || 0;
+      if (d >= maxDist * minFrac && !taken.has(key2(x, y))) pool.push({ x, y, d });
+    }
+    const picked = [];
+    while (picked.length < count && pool.length) {
+      const idx = Math.floor(rng() * pool.length);
+      const c = pool.splice(idx, 1)[0];
+      if (picked.some(p => Math.abs(p.x - c.x) + Math.abs(p.y - c.y) < 3)) continue;
+      picked.push(c); taken.add(key2(c.x, c.y));
+    }
+    return picked;
+  };
+  const runes = scatter(cfg.runes, 0.12).map(c => ({ x: c.x, y: c.y, got: false, spin: rng() * 6.28 }));
+  const keys = scatter(cfg.keys, 0.08).map(c => ({ x: c.x, y: c.y, got: false }));
+  const braziers = scatter(4, 0.18).map(c => ({ x: c.x, y: c.y, used: false, flick: rng() * 6.28 }));
+  // Brass gates guard shortcuts only: a candidate edge is accepted only
+  // if start, every shrine and the exit stay connected with it shut.
+  const gates = [];
+  const gateByEdge = new Map();
+  const mustReach = [exit, ...shrines];
+  for (let attempt = 0; attempt < 220 && gates.length < cfg.keys; attempt++) {
+    const x = 1 + Math.floor(rng() * (cols - 2));
+    const y = 1 + Math.floor(rng() * (rows - 2));
+    const horiz = rng() < 0.5;
+    const bx = horiz ? x + 1 : x, by = horiz ? y : y + 1;
+    if (bx >= cols || by >= rows) continue;
+    const wall = horiz ? cells[y][x].e : cells[y][x].s;
+    if (wall) continue;
+    const ek = edgeKey(x, y, bx, by);
+    if (gateByEdge.has(ek)) continue;
+    const blocked = new Set([...gateByEdge.keys(), ek]);
+    const test = bfsField(cells, cols, rows, start.x, start.y, blocked);
+    if (!mustReach.every(t => test.dist.has(key2(t.x, t.y)))) continue;
+    const gate = { ax: x, ay: y, bx, by, open: false, openT: 0 };
+    gates.push(gate); gateByEdge.set(ek, gate);
+  }
+  return {
+    depth, seed, cfg, diff, cols, rows, cells, start, exit, shrines,
+    runes, keys, braziers, gates, gateByEdge,
+    px: start.x + 0.5, py: start.y + 0.5, // player position in cell units
+    facing: 1, walkPhase: 0, moving: false,
+    explored: new Set(), trail: [],
+    time: 0, steps: 0, lastCell: key2(start.x, start.y),
+    oil: 100, keysHeld: 0, runesGot: 0, scoreBonus: 0,
+    revealRadius: 2.05, runeDouble: false, blessings: [],
+    path: null, pathTarget: null, popups: [], sparks: [],
+    won: false, grade: "", finalScore: 0, message: "", messageT: 0,
+    startedAt: 0,
+  };
+}
+function exploredPct(run) {
+  return Math.round((run.explored.size / (run.cols * run.rows)) * 100);
+}
+function shrinesLit(run) { return run.shrines.filter(s => s.lit).length; }
+function liveScore(run) {
+  const base = run.runesGot * 50 + shrinesLit(run) * 300 + exploredPct(run) * 5 + run.scoreBonus;
+  return Math.max(0, base - Math.floor(run.time / 6));
+}
+function revealAround(run, cx, cy) {
+  const r = run.revealRadius;
+  for (let y = Math.floor(cy - r); y <= Math.ceil(cy + r); y++)
+    for (let x = Math.floor(cx - r); x <= Math.ceil(cx + r); x++) {
+      if (x < 0 || y < 0 || x >= run.cols || y >= run.rows) continue;
+      if (dist2(x + 0.5, y + 0.5, cx, cy) <= r * r) run.explored.add(key2(x, y));
+    }
+}
+
+/* ---------------- global state ---------------- */
+const params = new URLSearchParams(location.search);
+const SHOT = params.get("shot");           // cover | play | map | win (screenshot scenes)
+const SHOT_SEED = parseInt(params.get("seed") || "20261212", 10) || 20261212;
+const state = {
+  screen: "title",            // title | play | map | win
+  overlay: null,              // pause | help | null
+  depth: 1, diffIndex: 1,
+  run: null,
+  titleRun: null,             // decorative maze behind the cover
+  soundOn: true,
+  hover: null,
+  buttons: [],                // rebuilt every frame: {x,y,w,h,id}
+  t: 0,                       // animation clock (frozen in shot mode)
+  toast: "",
+};
+function dailySeed() {
+  const d = new Date();
+  return d.getFullYear() * 10000 + (d.getMonth() + 1) * 100 + d.getDate();
+}
+function bestTime(depth) {
+  try {
+    const v = localStorage.getItem("lanterndeep-best-" + depth);
+    return v ? parseFloat(v) : null;
+  } catch (e) { return null; }
+}
+function saveBest(depth, sec) {
+  try {
+    const cur = bestTime(depth);
+    if (cur === null || sec < cur) localStorage.setItem("lanterndeep-best-" + depth, String(sec));
+  } catch (e) { /* private mode: best times simply do not persist */ }
+}
+function startRun(depth, seed) {
+  state.depth = depth;
+  state.run = newRun(depth, seed, state.diffIndex);
+  revealAround(state.run, state.run.px, state.run.py);
+  state.screen = "play";
+  state.overlay = null;
+  say(state.run, depthConfig(depth).name + " — light " + state.run.shrines.length + " shrines, then find the gate");
+}
+function say(run, text) { run.message = text; run.messageT = 4.2; }
+function popup(run, cx, cy, text, color) {
+  run.popups.push({ x: cx, y: cy, text, color: color || PAL.amberLit, age: 0 });
+}
+function burst(run, cx, cy, color, n) {
+  for (let i = 0; i < (n || 16); i++) {
+    const a = (i / (n || 16)) * Math.PI * 2 + hash2(i, run.steps, 3) * 0.6;
+    run.sparks.push({
+      x: cx, y: cy, vx: Math.cos(a) * (0.7 + hash2(i, 9, 1) * 1.1),
+      vy: Math.sin(a) * (0.7 + hash2(i, 4, 2) * 1.1) - 0.35,
+      age: 0, life: 0.9 + hash2(i, 2, 5) * 0.7, color,
+    });
+  }
+}
+
+/* ---------------- procedural audio ---------------- */
+// A soft pad chord, chimes for pickups, a warm swell for shrines.
+// Created lazily on the first click/keypress; silent until then.
+const AudioBox = {
+  ctx: null, master: null, padNodes: [],
+  ensure() {
+    if (this.ctx || !state.soundOn) return;
+    try {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return;
+      this.ctx = new AC();
+      this.master = this.ctx.createGain();
+      this.master.gain.value = 0.5;
+      this.master.connect(this.ctx.destination);
+      this.startPad();
+    } catch (e) { this.ctx = null; }
+  },
+  startPad() {
+    const notes = [110, 164.81, 220, 261.63]; // A2 E3 A3 C4 — a dusk-warm Am wash
+    for (const f of notes) {
+      const osc = this.ctx.createOscillator(), g = this.ctx.createGain();
+      osc.type = "sine"; osc.frequency.value = f;
+      g.gain.value = 0.016;
+      const lfo = this.ctx.createOscillator(), lfoG = this.ctx.createGain();
+      lfo.frequency.value = 0.07 + f / 4000; lfoG.gain.value = 0.007;
+      lfo.connect(lfoG); lfoG.connect(g.gain);
+      osc.connect(g); g.connect(this.master);
+      osc.start(); lfo.start();
+      this.padNodes.push(osc, lfo);
+    }
+  },
+  tone(freq, dur, gain, type, delay) {
+    if (!this.ctx || !state.soundOn) return;
+    const t0 = this.ctx.currentTime + (delay || 0);
+    const osc = this.ctx.createOscillator(), g = this.ctx.createGain();
+    osc.type = type || "sine"; osc.frequency.value = freq;
+    g.gain.setValueAtTime(0, t0);
+    g.gain.linearRampToValueAtTime(gain, t0 + 0.02);
+    g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+    osc.connect(g); g.connect(this.master);
+    osc.start(t0); osc.stop(t0 + dur + 0.05);
+  },
+  chime(step) { this.tone(660 * Math.pow(1.122, step % 8), 0.7, 0.06, "sine"); },
+  shrine() { [440, 554.37, 659.25, 880].forEach((f, i) => this.tone(f, 1.6, 0.07, "triangle", i * 0.13)); },
+  key() { this.tone(1174.66, 0.5, 0.05, "triangle"); this.tone(1567.98, 0.8, 0.04, "sine", 0.09); },
+  gate() { this.tone(196, 0.9, 0.08, "triangle"); this.tone(293.66, 1.1, 0.06, "triangle", 0.12); },
+  win() { [523.25, 659.25, 783.99, 1046.5, 1318.5].forEach((f, i) => this.tone(f, 1.8, 0.07, "triangle", i * 0.16)); },
+  step() { this.tone(90 + Math.random() * 30, 0.07, 0.012, "sine"); },
+};
+/* ---------------- drawing helpers ---------------- */
+function rr(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
+function panel(x, y, w, h, r) {
+  rr(x, y, w, h, r || 14);
+  const g = ctx.createLinearGradient(x, y, x, y + h);
+  g.addColorStop(0, "rgba(18,48,60,0.94)");
+  g.addColorStop(1, "rgba(10,30,40,0.96)");
+  ctx.fillStyle = g; ctx.fill();
+  ctx.strokeStyle = "rgba(232,184,106,0.45)"; ctx.lineWidth = 1.4; ctx.stroke();
+  rr(x + 5, y + 5, w - 10, h - 10, (r || 14) - 4);
+  ctx.strokeStyle = "rgba(232,184,106,0.16)"; ctx.lineWidth = 1; ctx.stroke();
+}
+function parchmentPanel(x, y, w, h) {
+  rr(x, y, w, h, 12);
+  const g = ctx.createRadialGradient(x + w / 2, y + h / 2, 40, x + w / 2, y + h / 2, w * 0.75);
+  g.addColorStop(0, "#f0e0b4"); g.addColorStop(0.75, "#e4d09c"); g.addColorStop(1, "#cdb37c");
+  ctx.fillStyle = g; ctx.fill();
+  ctx.strokeStyle = "#8a6d3c"; ctx.lineWidth = 2; ctx.stroke();
+  rr(x + 6, y + 6, w - 12, h - 12, 9);
+  ctx.strokeStyle = "rgba(122,90,44,0.45)"; ctx.lineWidth = 1; ctx.stroke();
+  // foxing spots, deterministic
+  for (let i = 0; i < 26; i++) {
+    const fx = x + 12 + hash2(i, 31, 7) * (w - 24);
+    const fy = y + 12 + hash2(i, 47, 8) * (h - 24);
+    ctx.fillStyle = "rgba(150,110,55," + (0.05 + hash2(i, 3, 9) * 0.07) + ")";
+    ctx.beginPath(); ctx.arc(fx, fy, 2 + hash2(i, 5, 1) * 7, 0, 6.29); ctx.fill();
+  }
+}
+function text(str, x, y, size, color, align, font, weight) {
+  ctx.font = (weight || "") + " " + size + "px " + (font || SERIF);
+  ctx.fillStyle = color;
+  ctx.textAlign = align || "left";
+  ctx.textBaseline = "alphabetic";
+  ctx.fillText(str, x, y);
+}
+function spacedText(str, x, y, size, color, align, spacing) {
+  ctx.font = size + "px " + SERIF;
+  try { ctx.letterSpacing = (spacing || 3) + "px"; } catch (e) { /* older canvas */ }
+  ctx.fillStyle = color; ctx.textAlign = align || "center";
+  ctx.fillText(str, x, y);
+  try { ctx.letterSpacing = "0px"; } catch (e) { /* ignore */ }
+}
+function glowDot(x, y, r, color, alpha) {
+  const g = ctx.createRadialGradient(x, y, 0, x, y, r);
+  g.addColorStop(0, color);
+  g.addColorStop(1, "rgba(0,0,0,0)");
+  ctx.save();
+  ctx.globalAlpha = alpha;
+  ctx.globalCompositeOperation = "lighter";
+  ctx.fillStyle = g;
+  ctx.beginPath(); ctx.arc(x, y, r, 0, 6.29); ctx.fill();
+  ctx.restore();
+}
+function button(id, x, y, w, h, label, opts) {
+  opts = opts || {};
+  state.buttons.push({ id, x, y, w, h });
+  const hot = state.hover === id;
+  rr(x, y, w, h, h / 2);
+  const g = ctx.createLinearGradient(x, y, x, y + h);
+  if (opts.primary) {
+    g.addColorStop(0, hot ? "#f6cd82" : "#eab964");
+    g.addColorStop(1, hot ? "#d99f45" : "#c98f38");
+  } else {
+    g.addColorStop(0, hot ? "rgba(43,122,118,0.95)" : "rgba(29,90,94,0.85)");
+    g.addColorStop(1, hot ? "rgba(29,90,94,0.95)" : "rgba(18,58,64,0.9)");
+  }
+  ctx.fillStyle = g; ctx.fill();
+  ctx.strokeStyle = opts.primary ? "#8a5f22" : "rgba(232,184,106,0.55)";
+  ctx.lineWidth = 1.3; ctx.stroke();
+  text(label, x + w / 2, y + h / 2 + (opts.size || 17) * 0.36, opts.size || 17,
+       opts.primary ? "#3d2a10" : PAL.cream, "center", SERIF, opts.primary ? "bold" : "");
+  return { x, y, w, h };
+}
+function duskBackdrop(t) {
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, "#0b2233"); g.addColorStop(0.45, "#0d2b38");
+  g.addColorStop(0.8, "#0a242e"); g.addColorStop(1, "#071820");
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  // stars
+  for (let i = 0; i < 130; i++) {
+    const sx = hash2(i, 11, 21) * W, sy = hash2(i, 23, 22) * H * 0.62;
+    const tw = 0.35 + 0.65 * Math.abs(Math.sin(t * 0.7 + i * 1.7));
+    ctx.fillStyle = "rgba(244,234,210," + (0.5 * tw * hash2(i, 7, 23)) + ")";
+    ctx.beginPath(); ctx.arc(sx, sy, hash2(i, 3, 24) * 1.5 + 0.4, 0, 6.29); ctx.fill();
+  }
+  // low moon with halo
+  glowDot(1152, 92, 130, "rgba(255,217,143,0.55)", 0.5);
+  ctx.fillStyle = "#f6e3b4";
+  ctx.beginPath(); ctx.arc(1152, 92, 30, 0, 6.29); ctx.fill();
+  ctx.fillStyle = "rgba(214,182,116,0.5)";
+  ctx.beginPath(); ctx.arc(1141, 83, 6, 0, 6.29); ctx.fill();
+  ctx.beginPath(); ctx.arc(1163, 103, 4.5, 0, 6.29); ctx.fill();
+  // distant hedge silhouettes
+  ctx.fillStyle = "rgba(8,30,34,0.85)";
+  ctx.beginPath(); ctx.moveTo(0, H);
+  for (let x = 0; x <= W; x += 64) {
+    const peak = H - 26 - hash2(x / 64, 5, 31) * 54 - Math.sin(x * 0.004 + 2) * 14;
+    ctx.quadraticCurveTo(x + 32, peak - 26, x + 64, peak + 12);
+  }
+  ctx.lineTo(W, H); ctx.closePath(); ctx.fill();
+}
+function fireflies(t, area, n, seedSalt) {
+  for (let i = 0; i < n; i++) {
+    const bx = area.x + hash2(i, seedSalt, 41) * area.w;
+    const by = area.y + hash2(i, seedSalt + 1, 42) * area.h;
+    const x = bx + Math.sin(t * 0.35 + i * 2.39) * 26;
+    const y = by + Math.cos(t * 0.28 + i * 1.71) * 16;
+    const pulse = Math.max(0, Math.sin(t * 1.3 + i * 2.7));
+    if (pulse < 0.25) continue;
+    glowDot(x, y, 13, "rgba(255,205,110,0.9)", 0.35 * pulse);
+    ctx.fillStyle = "rgba(255,228,160," + (0.9 * pulse) + ")";
+    ctx.beginPath(); ctx.arc(x, y, 1.7, 0, 6.29); ctx.fill();
+  }
+}
+function vignette() {
+  const g = ctx.createRadialGradient(W / 2, H / 2, H * 0.42, W / 2, H / 2, H * 0.98);
+  g.addColorStop(0, "rgba(0,0,0,0)");
+  g.addColorStop(1, "rgba(2,8,12,0.5)");
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+}
+
+/* ---------------- maze rendering ---------------- */
+// Board geometry: where the maze sits on screen for a given run.
+function boardGeom(run, area) {
+  const tile = Math.min(area.w / run.cols, area.h / run.rows);
+  const w = tile * run.cols, h = tile * run.rows;
+  return { ox: area.x + (area.w - w) / 2, oy: area.y + (area.h - h) / 2, tile, w, h };
+}
+const PLAY_AREA = { x: 26, y: 86, w: 926, h: 608 };
+
+function drawFloor(run, geom, t) {
+  const { ox, oy, tile } = geom;
+  // stone slab under the whole maze
+  rr(ox - 12, oy - 12, geom.w + 24, geom.h + 24, 16);
+  ctx.fillStyle = "#0a2029"; ctx.fill();
+  ctx.strokeStyle = "rgba(232,184,106,0.35)"; ctx.lineWidth = 1.5; ctx.stroke();
+  for (let y = 0; y < run.rows; y++) for (let x = 0; x < run.cols; x++) {
+    const px = ox + x * tile, py = oy + y * tile;
+    const v = hash2(x, y, run.seed % 97);
+    ctx.fillStyle = v < 0.4 ? PAL.floorA : v < 0.75 ? PAL.floorB : PAL.floorC;
+    ctx.fillRect(px, py, tile + 0.5, tile + 0.5);
+    // worn flagstone seams + speckle
+    ctx.strokeStyle = "rgba(6,18,24,0.35)"; ctx.lineWidth = 1;
+    ctx.strokeRect(px + 1.5, py + 1.5, tile - 3, tile - 3);
+    for (let i = 0; i < 3; i++) {
+      const sx = px + hash2(x * 3 + i, y, 51) * tile;
+      const sy = py + hash2(x, y * 3 + i, 52) * tile;
+      ctx.fillStyle = "rgba(159,184,180," + (0.05 + hash2(i, x + y, 53) * 0.08) + ")";
+      ctx.beginPath(); ctx.arc(sx, sy, 1 + hash2(i, y, 54) * 1.6, 0, 6.29); ctx.fill();
+    }
+    // moss creeping from a corner now and then
+    if (v > 0.86) {
+      ctx.fillStyle = "rgba(47,138,114,0.20)";
+      ctx.beginPath();
+      ctx.arc(px + tile * hash2(x, y, 55), py + tile * hash2(y, x, 56), tile * 0.2, 0, 6.29);
+      ctx.fill();
+    }
+  }
+}
+function drawWalls(run, geom, t) {
+  const { ox, oy, tile } = geom;
+  const wt = Math.max(9, tile * 0.32);
+  const segs = [];
+  for (let y = 0; y < run.rows; y++) for (let x = 0; x < run.cols; x++) {
+    const c = run.cells[y][x];
+    if (c.n) segs.push({ x: ox + x * tile - wt / 2, y: oy + y * tile - wt / 2, w: tile + wt, h: wt, horiz: true, cx: x, cy: y });
+    if (c.w) segs.push({ x: ox + x * tile - wt / 2, y: oy + y * tile - wt / 2, w: wt, h: tile + wt, horiz: false, cx: x, cy: y });
+    if (x === run.cols - 1 && c.e) segs.push({ x: ox + (x + 1) * tile - wt / 2, y: oy + y * tile - wt / 2, w: wt, h: tile + wt, horiz: false, cx: x, cy: y });
+    if (y === run.rows - 1 && c.s) segs.push({ x: ox + x * tile - wt / 2, y: oy + (y + 1) * tile - wt / 2, w: tile + wt, h: wt, horiz: true, cx: x, cy: y });
+  }
+  // drop shadows first, so hedges sit above the floor
+  for (const s of segs) {
+    rr(s.x + 3, s.y + 5, s.w, s.h, wt * 0.42);
+    ctx.fillStyle = "rgba(3,12,16,0.45)"; ctx.fill();
+  }
+  for (const s of segs) {
+    const g = s.horiz
+      ? ctx.createLinearGradient(s.x, s.y, s.x, s.y + s.h)
+      : ctx.createLinearGradient(s.x, s.y, s.x + s.w, s.y);
+    g.addColorStop(0, PAL.hedgeHi); g.addColorStop(0.45, PAL.hedgeTop); g.addColorStop(1, PAL.hedge);
+    rr(s.x, s.y, s.w, s.h, wt * 0.42);
+    ctx.fillStyle = g; ctx.fill();
+    ctx.strokeStyle = "rgba(6,26,24,0.65)"; ctx.lineWidth = 1; ctx.stroke();
+    // leaf clusters + the odd night flower, stable per segment
+    const leaves = Math.max(2, Math.round(tile / 13));
+    for (let i = 0; i < leaves; i++) {
+      const f = (i + 0.5) / leaves;
+      const lx = s.horiz ? s.x + s.w * f + (hash2(s.cx, s.cy + i, 61) - 0.5) * 6
+                         : s.x + s.w / 2 + (hash2(s.cx + i, s.cy, 62) - 0.5) * wt * 0.5;
+      const ly = s.horiz ? s.y + s.h / 2 + (hash2(s.cx + i, s.cy, 63) - 0.5) * wt * 0.5
+                         : s.y + s.h * f + (hash2(s.cx, s.cy + i, 64) - 0.5) * 6;
+      ctx.fillStyle = hash2(i, s.cx * 7 + s.cy, 65) < 0.16 ? "rgba(229,138,165,0.85)"
+                    : "rgba(84,178,140," + (0.35 + hash2(i, s.cy, 66) * 0.4) + ")";
+      ctx.beginPath(); ctx.arc(lx, ly, 1.6 + hash2(i, s.cx, 67) * 2.2, 0, 6.29); ctx.fill();
+    }
+  }
+  // stone posts where hedge lines meet the border corners
+  ctx.fillStyle = PAL.stone;
+  for (const [gx, gy] of [[0, 0], [run.cols, 0], [0, run.rows], [run.cols, run.rows]]) {
+    const px = ox + gx * tile, py = oy + gy * tile;
+    ctx.beginPath(); ctx.arc(px, py, wt * 0.52, 0, 6.29); ctx.fill();
+    ctx.fillStyle = PAL.stoneHi;
+    ctx.beginPath(); ctx.arc(px - wt * 0.14, py - wt * 0.16, wt * 0.3, 0, 6.29); ctx.fill();
+    ctx.fillStyle = PAL.stone;
+  }
+}
+/* ---------------- landmarks & pickups ---------------- */
+function cellCentre(geom, cx, cy) {
+  return { x: geom.ox + (cx + 0.5) * geom.tile, y: geom.oy + (cy + 0.5) * geom.tile };
+}
+function drawGlyph(kind, x, y, s, color) {
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.strokeStyle = color; ctx.fillStyle = color; ctx.lineWidth = Math.max(1.6, s * 0.14);
+  ctx.lineCap = "round"; ctx.lineJoin = "round";
+  if (kind === "flame") {
+    ctx.beginPath();
+    ctx.moveTo(0, -s);
+    ctx.bezierCurveTo(s * 0.75, -s * 0.25, s * 0.55, s * 0.55, 0, s * 0.8);
+    ctx.bezierCurveTo(-s * 0.55, s * 0.55, -s * 0.75, -s * 0.25, 0, -s);
+    ctx.fill();
+  } else if (kind === "wave") {
+    for (const dy of [-0.42, 0.05, 0.52]) {
+      ctx.beginPath();
+      ctx.moveTo(-s, s * dy);
+      ctx.quadraticCurveTo(-s * 0.5, s * (dy - 0.42), 0, s * dy);
+      ctx.quadraticCurveTo(s * 0.5, s * (dy + 0.42), s, s * dy);
+      ctx.stroke();
+    }
+  } else if (kind === "star") {
+    ctx.beginPath();
+    for (let i = 0; i < 10; i++) {
+      const a = -Math.PI / 2 + i * Math.PI / 5;
+      const r = i % 2 === 0 ? s : s * 0.45;
+      const px = Math.cos(a) * r, py = Math.sin(a) * r;
+      if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+    }
+    ctx.closePath(); ctx.fill();
+  } else { // rose: a little spiral bloom
+    for (let i = 0; i < 5; i++) {
+      const a = i * (Math.PI * 2 / 5);
+      ctx.beginPath();
+      ctx.arc(Math.cos(a) * s * 0.52, Math.sin(a) * s * 0.52, s * 0.42, 0, 6.29);
+      ctx.fill();
+    }
+    ctx.fillStyle = "#fff3d6";
+    ctx.beginPath(); ctx.arc(0, 0, s * 0.3, 0, 6.29); ctx.fill();
+  }
+  ctx.restore();
+}
+function drawShrine(run, geom, shrine, t) {
+  const { x, y } = cellCentre(geom, shrine.x, shrine.y);
+  const tile = geom.tile, s = tile * 0.5;
+  const lit = shrine.lit;
+  const breathe = 0.5 + 0.5 * Math.sin(t * 2 + shrine.pulse);
+  if (lit) glowDot(x, y - s * 0.25, tile * (1.5 + breathe * 0.25), shrine.kind.color, 0.5);
+  else glowDot(x, y - s * 0.25, tile * 0.8, shrine.kind.color, 0.16 + breathe * 0.08);
+  // stone plinth and two pillars
+  ctx.fillStyle = "rgba(3,12,16,0.4)";
+  ctx.beginPath(); ctx.ellipse(x, y + s * 0.78, s * 0.95, s * 0.3, 0, 0, 6.29); ctx.fill();
+  rr(x - s * 0.92, y + s * 0.42, s * 1.84, s * 0.42, 5);
+  ctx.fillStyle = lit ? "#54707a" : "#3a515b"; ctx.fill();
+  ctx.strokeStyle = "rgba(6,18,24,0.6)"; ctx.stroke();
+  for (const side of [-1, 1]) {
+    rr(x + side * s * 0.78 - s * 0.15, y - s * 0.72, s * 0.3, s * 1.2, 4);
+    ctx.fillStyle = lit ? "#5d7f89" : "#425c66"; ctx.fill(); ctx.stroke();
+    ctx.fillStyle = lit ? shrine.kind.color : "#5a6d72";
+    ctx.beginPath(); ctx.arc(x + side * s * 0.78, y - s * 0.82, s * 0.17, 0, 6.29); ctx.fill();
+  }
+  // lintel with the shrine's glyph
+  rr(x - s * 1.02, y - s * 1.06, s * 2.04, s * 0.34, 6);
+  ctx.fillStyle = lit ? "#648693" : "#47626c"; ctx.fill(); ctx.stroke();
+  drawGlyph(shrine.kind.glyph, x, y - s * 0.89, s * 0.2, lit ? "#fff3d6" : shrine.kind.color);
+  // the bowl and its flame (or cold ash)
+  ctx.beginPath();
+  ctx.moveTo(x - s * 0.52, y + s * 0.08);
+  ctx.quadraticCurveTo(x, y + s * 0.62, x + s * 0.52, y + s * 0.08);
+  ctx.closePath();
+  ctx.fillStyle = lit ? "#8a6a34" : "#4c4238"; ctx.fill();
+  ctx.strokeStyle = "rgba(6,18,24,0.55)"; ctx.stroke();
+  if (lit) {
+    const flick = Math.sin(t * 9 + shrine.pulse) * 0.08 + Math.sin(t * 23 + shrine.pulse) * 0.04;
+    for (const [scale, col] of [[1, "#ff9d4d"], [0.66, "#ffc46b"], [0.38, "#fff0c0"]]) {
+      ctx.beginPath();
+      ctx.moveTo(x, y - s * (0.72 + flick) * scale);
+      ctx.bezierCurveTo(x + s * 0.34 * scale, y - s * 0.3 * scale, x + s * 0.26 * scale, y + s * 0.1, x, y + s * 0.12);
+      ctx.bezierCurveTo(x - s * 0.26 * scale, y + s * 0.1, x - s * 0.34 * scale, y - s * 0.3 * scale, x, y - s * (0.72 + flick) * scale);
+      ctx.fillStyle = col; ctx.fill();
+    }
+  } else {
+    ctx.fillStyle = "rgba(190,200,200,0.5)";
+    ctx.beginPath(); ctx.ellipse(x, y + s * 0.06, s * 0.4, s * 0.12, 0, 0, 6.29); ctx.fill();
+    // a hopeful spark circles a cold shrine
+    const a = t * 1.6 + shrine.pulse;
+    ctx.fillStyle = shrine.kind.color;
+    ctx.beginPath(); ctx.arc(x + Math.cos(a) * s * 0.72, y - s * 0.3 + Math.sin(a) * s * 0.3, 2.4, 0, 6.29); ctx.fill();
+  }
+}
+// Gate caption on a dark pill, so it never dissolves into hedge or fog.
+function exitLabel(x, y, str, size) {
+  ctx.font = "bold " + size + "px " + SANS;
+  const wdt = ctx.measureText(str).width + 18;
+  rr(x - wdt / 2, y - size - 4, wdt, size + 11, (size + 11) / 2);
+  ctx.fillStyle = "rgba(8,24,32,0.88)"; ctx.fill();
+  ctx.strokeStyle = "rgba(255,217,143,0.55)"; ctx.lineWidth = 1.1; ctx.stroke();
+  text(str, x, y, size, "#ffe9b8", "center", SANS, "bold");
+}
+function drawExit(run, geom, t) {
+  const { x, y } = cellCentre(geom, run.exit.x, run.exit.y);
+  const tile = geom.tile, s = tile * 0.56;
+  const ready = shrinesLit(run) >= run.shrines.length;
+  const breathe = 0.5 + 0.5 * Math.sin(t * 1.8);
+  // light beam spilling upward — the way out, worth finding
+  const beam = ctx.createLinearGradient(x, y - tile * 1.7, x, y);
+  beam.addColorStop(0, "rgba(255,217,143,0)");
+  beam.addColorStop(1, ready ? "rgba(255,217,143,0.5)" : "rgba(255,217,143,0.22)");
+  ctx.fillStyle = beam;
+  ctx.beginPath();
+  ctx.moveTo(x - s * 0.62, y);
+  ctx.lineTo(x - s * 0.16, y - tile * 1.7);
+  ctx.lineTo(x + s * 0.16, y - tile * 1.7);
+  ctx.lineTo(x + s * 0.62, y);
+  ctx.closePath(); ctx.fill();
+  glowDot(x, y - s * 0.2, tile * (ready ? 1.9 + breathe * 0.4 : 1.15), "rgba(255,205,110,0.95)", ready ? 0.62 : 0.34);
+  // arched gate
+  ctx.fillStyle = "rgba(3,12,16,0.4)";
+  ctx.beginPath(); ctx.ellipse(x, y + s * 0.95, s * 1.05, s * 0.3, 0, 0, 6.29); ctx.fill();
+  ctx.beginPath();
+  ctx.moveTo(x - s * 0.86, y + s * 0.95);
+  ctx.lineTo(x - s * 0.86, y - s * 0.35);
+  ctx.quadraticCurveTo(x, y - s * 1.55, x + s * 0.86, y - s * 0.35);
+  ctx.lineTo(x + s * 0.86, y + s * 0.95);
+  ctx.closePath();
+  const g = ctx.createLinearGradient(x, y - s * 1.4, x, y + s);
+  g.addColorStop(0, ready ? "#ffe9b8" : "#9db8ad");
+  g.addColorStop(1, ready ? "#e8a94e" : "#4d7268");
+  ctx.fillStyle = g; ctx.fill();
+  ctx.strokeStyle = "#6e5226"; ctx.lineWidth = 2.4; ctx.stroke();
+  // inner doorway, brighter when the shrines are lit
+  ctx.beginPath();
+  ctx.moveTo(x - s * 0.52, y + s * 0.95);
+  ctx.lineTo(x - s * 0.52, y - s * 0.28);
+  ctx.quadraticCurveTo(x, y - s * 1.08, x + s * 0.52, y - s * 0.28);
+  ctx.lineTo(x + s * 0.52, y + s * 0.95);
+  ctx.closePath();
+  ctx.fillStyle = ready ? "#fff7dd" : "rgba(23,51,61,0.88)"; ctx.fill();
+  if (!ready) {
+    // sleeping seal: one dark pip per unlit shrine
+    const left = run.shrines.length - shrinesLit(run);
+    for (let i = 0; i < run.shrines.length; i++) {
+      const px = x + (i - (run.shrines.length - 1) / 2) * s * 0.42;
+      ctx.fillStyle = i < shrinesLit(run) ? PAL.amberLit : "rgba(159,184,180,0.4)";
+      ctx.beginPath(); ctx.arc(px, y + s * 0.25, s * 0.13, 0, 6.29); ctx.fill();
+    }
+    if (left > 0) exitLabel(x, y + s * 1.32, left + " shrine" + (left > 1 ? "s" : "") + " sleep", Math.max(11, tile * 0.3));
+  } else {
+    exitLabel(x, y + s * 1.34, "THE GATE IS OPEN", Math.max(11, tile * 0.32));
+  }
+  // lantern posts flanking the gate
+  for (const side of [-1, 1]) {
+    const lx = x + side * s * 1.18;
+    ctx.strokeStyle = "#2c2418"; ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.moveTo(lx, y + s * 0.95); ctx.lineTo(lx, y - s * 0.55); ctx.stroke();
+    glowDot(lx, y - s * 0.68, tile * 0.55, "rgba(255,190,100,0.9)", 0.5 + breathe * 0.2);
+    rr(lx - 5, y - s * 0.68 - 7, 10, 14, 3);
+    ctx.fillStyle = "#ffd98f"; ctx.fill();
+    ctx.strokeStyle = "#6e5226"; ctx.lineWidth = 1.4; ctx.stroke();
+  }
+}
+function drawRune(geom, rune, t) {
+  const { x, y } = cellCentre(geom, rune.x, rune.y);
+  const bob = Math.sin(t * 2.2 + rune.spin) * geom.tile * 0.07;
+  const s = geom.tile * 0.21;
+  glowDot(x, y + bob, geom.tile * 0.62, "rgba(127,227,208,0.9)", 0.4);
+  ctx.save();
+  ctx.translate(x, y + bob);
+  ctx.rotate(Math.sin(t * 1.4 + rune.spin) * 0.35);
+  ctx.beginPath();
+  ctx.moveTo(0, -s * 1.25); ctx.lineTo(s * 0.72, 0); ctx.lineTo(0, s * 1.25); ctx.lineTo(-s * 0.72, 0);
+  ctx.closePath();
+  const g = ctx.createLinearGradient(0, -s, 0, s);
+  g.addColorStop(0, "#c9fff2"); g.addColorStop(1, "#35b8a2");
+  ctx.fillStyle = g; ctx.fill();
+  ctx.strokeStyle = "#1d7a6c"; ctx.lineWidth = 1.4; ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(0, -s * 1.25); ctx.lineTo(0, s * 1.25);
+  ctx.strokeStyle = "rgba(255,255,255,0.65)"; ctx.stroke();
+  ctx.restore();
+}
+function drawKey(geom, keyItem, t) {
+  const { x, y } = cellCentre(geom, keyItem.x, keyItem.y);
+  const bob = Math.sin(t * 2 + keyItem.x) * geom.tile * 0.06;
+  const s = geom.tile * 0.3;
+  glowDot(x, y + bob, geom.tile * 0.66, "rgba(255,205,110,0.95)", 0.45);
+  ctx.save();
+  ctx.translate(x, y + bob);
+  ctx.rotate(-0.6 + Math.sin(t * 1.2 + keyItem.y) * 0.12);
+  ctx.strokeStyle = "#e8b86a"; ctx.lineWidth = Math.max(2.4, s * 0.22); ctx.lineCap = "round";
+  ctx.beginPath(); ctx.arc(-s * 0.55, 0, s * 0.42, 0, 6.29); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(-s * 0.16, 0); ctx.lineTo(s * 0.95, 0); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(s * 0.62, 0); ctx.lineTo(s * 0.62, s * 0.42); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(s * 0.95, 0); ctx.lineTo(s * 0.95, s * 0.55); ctx.stroke();
+  ctx.restore();
+}
+function drawBrazier(geom, b, t) {
+  const { x, y } = cellCentre(geom, b.x, b.y);
+  const s = geom.tile * 0.34;
+  const flick = Math.sin(t * 8 + b.flick) * 0.1;
+  glowDot(x, y - s * 0.5, geom.tile * 1.05, "rgba(255,157,77,0.9)", b.used ? 0.14 : 0.42);
+  ctx.strokeStyle = "#241a10"; ctx.lineWidth = 3; ctx.lineCap = "round";
+  for (const side of [-1, 0, 1]) {
+    ctx.beginPath();
+    ctx.moveTo(x + side * s * 0.55, y + s * 0.95);
+    ctx.lineTo(x + side * s * 0.22, y + s * 0.1);
+    ctx.stroke();
+  }
+  ctx.beginPath();
+  ctx.moveTo(x - s * 0.85, y - s * 0.12);
+  ctx.quadraticCurveTo(x, y + s * 0.55, x + s * 0.85, y - s * 0.12);
+  ctx.closePath();
+  ctx.fillStyle = "#5a4630"; ctx.fill();
+  ctx.strokeStyle = "rgba(6,18,24,0.6)"; ctx.lineWidth = 1.2; ctx.stroke();
+  const flameH = b.used ? 0.35 : 1;
+  for (const [scale, col] of [[1, "#ff9d4d"], [0.62, "#ffc46b"], [0.34, "#fff0c0"]]) {
+    ctx.beginPath();
+    ctx.moveTo(x, y - s * (1.15 + flick) * scale * flameH - s * 0.1);
+    ctx.bezierCurveTo(x + s * 0.4 * scale, y - s * 0.5, x + s * 0.3 * scale, y, x, y);
+    ctx.bezierCurveTo(x - s * 0.3 * scale, y, x - s * 0.4 * scale, y - s * 0.5, x, y - s * (1.15 + flick) * scale * flameH - s * 0.1);
+    ctx.fillStyle = col; ctx.fill();
+  }
+}
+function drawGate(run, geom, gate, t) {
+  const a = cellCentre(geom, gate.ax, gate.ay), b = cellCentre(geom, gate.bx, gate.by);
+  const mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2;
+  const horiz = gate.ay === gate.by; // gate bars run across the passage
+  const tile = geom.tile, len = tile * 0.9, thick = Math.max(9, tile * 0.24);
+  const sink = gate.open ? clamp(gate.openT, 0, 1) : 0;
+  ctx.save();
+  ctx.translate(mx, my);
+  if (!horiz) ctx.rotate(Math.PI / 2);
+  ctx.globalAlpha = 1 - sink * 0.85;
+  const drop = sink * thick * 1.6;
+  rr(-len / 2, -thick / 2 + drop, len, thick, 5);
+  ctx.fillStyle = "#4a3620"; ctx.fill();
+  ctx.strokeStyle = "#2c1f10"; ctx.lineWidth = 1.6; ctx.stroke();
+  // brass bars
+  const bars = 5;
+  for (let i = 0; i < bars; i++) {
+    const bx = -len / 2 + (i + 0.5) * (len / bars);
+    rr(bx - 2.4, -thick / 2 + drop + 2, 4.8, thick - 4, 2.4);
+    ctx.fillStyle = "#d9a94f"; ctx.fill();
+  }
+  // keyhole plate
+  ctx.beginPath(); ctx.arc(0, drop, thick * 0.34, 0, 6.29);
+  ctx.fillStyle = "#e8b86a"; ctx.fill();
+  ctx.strokeStyle = "#8a5f22"; ctx.stroke();
+  ctx.fillStyle = "#3d2a10";
+  ctx.beginPath(); ctx.arc(0, drop - 1.5, 3, 0, 6.29); ctx.fill();
+  ctx.fillRect(-1.6, drop - 1, 3.2, 6);
+  ctx.restore();
+  if (!gate.open) glowDot(mx, my, tile * 0.55, "rgba(255,205,110,0.9)", 0.28 + 0.1 * Math.sin(t * 2.4));
+}
+
+/* ---------------- the lantern-keeper ---------------- */
+function drawKeeper(x, y, scale, facing, walkPhase, moving, t, oilFrac) {
+  const bob = moving ? Math.abs(Math.sin(walkPhase)) * scale * 0.09 : Math.sin(t * 1.7) * scale * 0.025;
+  const s = scale;
+  ctx.save();
+  ctx.translate(x, y - bob);
+  ctx.scale(facing, 1);
+  // ground shadow stays un-flipped visually (ellipse is symmetric)
+  ctx.fillStyle = "rgba(3,12,16,0.45)";
+  ctx.beginPath(); ctx.ellipse(0, s * 0.52 + bob, s * 0.42, s * 0.14, 0, 0, 6.29); ctx.fill();
+  // little boots, alternating while walking
+  const stepSwing = moving ? Math.sin(walkPhase) * s * 0.16 : 0;
+  ctx.fillStyle = "#2c2418";
+  rr(-s * 0.2 + stepSwing, s * 0.4, s * 0.17, s * 0.14, s * 0.05); ctx.fill();
+  rr(s * 0.04 - stepSwing, s * 0.4, s * 0.17, s * 0.14, s * 0.05); ctx.fill();
+  // cloak: a teardrop of deep teal with a stitched hem
+  const cloak = ctx.createLinearGradient(0, -s * 0.62, 0, s * 0.5);
+  cloak.addColorStop(0, "#2b7a76"); cloak.addColorStop(0.55, "#1d5a5e"); cloak.addColorStop(1, "#123f46");
+  ctx.beginPath();
+  ctx.moveTo(0, -s * 0.66);
+  ctx.bezierCurveTo(s * 0.42, -s * 0.5, s * 0.46, s * 0.1, s * 0.4, s * 0.46);
+  ctx.quadraticCurveTo(0, s * 0.58, -s * 0.4, s * 0.46);
+  ctx.bezierCurveTo(-s * 0.46, s * 0.1, -s * 0.42, -s * 0.5, 0, -s * 0.66);
+  ctx.closePath();
+  ctx.fillStyle = cloak; ctx.fill();
+  ctx.strokeStyle = "rgba(6,26,28,0.7)"; ctx.lineWidth = Math.max(1.2, s * 0.03); ctx.stroke();
+  ctx.setLineDash([s * 0.07, s * 0.06]);
+  ctx.strokeStyle = "rgba(232,184,106,0.55)"; ctx.lineWidth = Math.max(1, s * 0.028);
+  ctx.beginPath();
+  ctx.moveTo(-s * 0.33, s * 0.36);
+  ctx.quadraticCurveTo(0, s * 0.48, s * 0.33, s * 0.36);
+  ctx.stroke();
+  ctx.setLineDash([]);
+  // amber scarf, tail fluttering behind
+  const flutter = Math.sin(t * 3.1 + walkPhase * 0.6) * s * 0.05;
+  ctx.beginPath();
+  ctx.moveTo(-s * 0.12, -s * 0.3);
+  ctx.quadraticCurveTo(-s * 0.44, -s * 0.24 + flutter, -s * 0.48, s * 0.06 + flutter * 1.6);
+  ctx.quadraticCurveTo(-s * 0.3, -s * 0.02, -s * 0.16, -s * 0.14);
+  ctx.closePath();
+  ctx.fillStyle = "#d98f3e"; ctx.fill();
+  rr(-s * 0.24, -s * 0.42, s * 0.48, s * 0.17, s * 0.08);
+  ctx.fillStyle = "#e8a94e"; ctx.fill();
+  ctx.strokeStyle = "rgba(110,82,38,0.6)"; ctx.lineWidth = 1; ctx.stroke();
+  // hood and shadowed face with two kind eyes
+  ctx.beginPath(); ctx.arc(0, -s * 0.52, s * 0.3, 0, 6.29);
+  ctx.fillStyle = "#22665a"; ctx.fill();
+  ctx.strokeStyle = "rgba(6,26,28,0.7)"; ctx.stroke();
+  ctx.beginPath(); ctx.arc(s * 0.03, -s * 0.5, s * 0.21, 0, 6.29);
+  ctx.fillStyle = "#10222b"; ctx.fill();
+  ctx.fillStyle = "#ffe9b8";
+  ctx.beginPath(); ctx.arc(s * 0.1, -s * 0.52, s * 0.035, 0, 6.29); ctx.fill();
+  ctx.beginPath(); ctx.arc(s * 0.19, -s * 0.52, s * 0.035, 0, 6.29); ctx.fill();
+  // hood point with a brass bell
+  ctx.beginPath();
+  ctx.moveTo(-s * 0.24, -s * 0.68);
+  ctx.quadraticCurveTo(-s * 0.44, -s * 0.94, -s * 0.16, -s * 0.98);
+  ctx.quadraticCurveTo(s * 0.02, -s * 0.82, s * 0.1, -s * 0.74);
+  ctx.closePath();
+  ctx.fillStyle = "#2b7a76"; ctx.fill(); ctx.stroke();
+  ctx.fillStyle = "#e8b86a";
+  ctx.beginPath(); ctx.arc(-s * 0.17, -s * 0.97, s * 0.055, 0, 6.29); ctx.fill();
+  // arm reaching to the lantern, lantern swinging gently
+  const swing = Math.sin(t * 2.1 + walkPhase * 0.8) * 0.14;
+  const handX = s * 0.44, handY = -s * 0.08 + (moving ? Math.sin(walkPhase) * s * 0.04 : 0);
+  ctx.strokeStyle = "#1d5a5e"; ctx.lineWidth = s * 0.15; ctx.lineCap = "round";
+  ctx.beginPath(); ctx.moveTo(s * 0.24, -s * 0.2); ctx.quadraticCurveTo(s * 0.42, -s * 0.16, handX, handY); ctx.stroke();
+  const lx = handX + Math.sin(swing) * s * 0.3;
+  const ly = handY + s * 0.3;
+  ctx.strokeStyle = "#2c2418"; ctx.lineWidth = Math.max(1.4, s * 0.035);
+  ctx.beginPath(); ctx.moveTo(handX, handY); ctx.lineTo(lx, ly - s * 0.16); ctx.stroke();
+  const light = 0.45 + oilFrac * 0.55;
+  glowDot(lx, ly, s * (1.5 + oilFrac * 1.1), "rgba(255,190,100,0.95)", 0.55 * light);
+  rr(lx - s * 0.13, ly - s * 0.17, s * 0.26, s * 0.36, s * 0.05);
+  ctx.fillStyle = "#3d2f1a"; ctx.fill();
+  rr(lx - s * 0.09, ly - s * 0.12, s * 0.18, s * 0.26, s * 0.04);
+  const flameG = ctx.createRadialGradient(lx, ly, 0, lx, ly, s * 0.16);
+  flameG.addColorStop(0, "#fff6da"); flameG.addColorStop(0.55, "#ffd98f"); flameG.addColorStop(1, "#ff9d4d");
+  ctx.fillStyle = flameG; ctx.fill();
+  rr(lx - s * 0.16, ly - s * 0.24, s * 0.32, s * 0.08, s * 0.04);
+  ctx.fillStyle = "#6e5226"; ctx.fill();
+  ctx.restore();
+}
+/* ---------------- parchment minimap ---------------- */
+// The map that fills as you go: only explored cells are inked in.
+// Unexplored parchment stays blank (with a whisper of grid), so the
+// filling-in is visible at a glance in every screenshot.
+// One-line key under the big parchment map: shrine / rune / brass
+// gate / exit gate / keeper, drawn with the same marks as the map.
+function drawMapLegend(x, y, w, h) {
+  const ly = y + h - 44;
+  const items = [
+    ["shrine", mx => {
+      ctx.beginPath(); ctx.arc(mx, ly - 5, 9, 0, 6.29);
+      ctx.fillStyle = "#f0a3bc"; ctx.fill();
+      ctx.strokeStyle = "#5d4726"; ctx.lineWidth = 1.3; ctx.stroke();
+      drawGlyph("rose", mx, ly - 5, 5.5, "#4a3a22");
+    }],
+    ["rune", mx => {
+      ctx.fillStyle = "#1d8a76";
+      ctx.beginPath();
+      ctx.moveTo(mx, ly - 14); ctx.lineTo(mx + 7, ly - 5);
+      ctx.lineTo(mx, ly + 4); ctx.lineTo(mx - 7, ly - 5);
+      ctx.closePath(); ctx.fill();
+    }],
+    ["brass gate", mx => {
+      ctx.fillStyle = "#a8742a";
+      ctx.fillRect(mx - 11, ly - 9, 22, 8);
+      ctx.fillStyle = "#e8b86a";
+      ctx.beginPath(); ctx.arc(mx, ly - 5, 3.4, 0, 6.29); ctx.fill();
+    }],
+    ["exit gate", mx => {
+      ctx.beginPath(); ctx.arc(mx, ly - 5, 9.5, 0, 6.29);
+      ctx.fillStyle = "#e8a94e"; ctx.fill();
+      ctx.strokeStyle = "#6e5226"; ctx.lineWidth = 1.4; ctx.stroke();
+      drawGlyph("star", mx, ly - 5, 5.5, "#fff7dd");
+    }],
+    ["keeper", mx => {
+      ctx.beginPath(); ctx.arc(mx, ly - 5, 7, 0, 6.29);
+      ctx.fillStyle = "#1d5a5e"; ctx.fill();
+      ctx.strokeStyle = "#fff7dd"; ctx.lineWidth = 1.6; ctx.stroke();
+    }],
+  ];
+  ctx.font = "bold 13.5px " + SANS;
+  const widths = items.map(([label]) => 26 + ctx.measureText(label).width);
+  let lx = x + (w - (widths.reduce((a, b) => a + b, 0) + 26 * (items.length - 1))) / 2;
+  items.forEach(([label, draw], i) => {
+    draw(lx + 11);
+    text(label, lx + 26, ly, 13.5, PAL.parchmentInk, "left", SANS, "bold");
+    lx += widths[i] + 26;
+  });
+}
+function drawMinimap(run, x, y, w, h, t, big) {
+  parchmentPanel(x, y, w, h);
+  const pad = big ? 26 : 16;
+  const titleH = big ? 44 : 30;
+  text(big ? "The Keeper's Map" : "MAP — FILLS AS YOU WALK", x + w / 2, y + (big ? 36 : 24),
+       big ? 25 : 12.5, PAL.parchmentInk, "center", SERIF, "bold");
+  const area = { x: x + pad, y: y + titleH, w: w - pad * 2, h: h - titleH - pad - (big ? 58 : 22) };
+  const tile = Math.min(area.w / run.cols, area.h / run.rows);
+  const ox = area.x + (area.w - tile * run.cols) / 2;
+  const oy = area.y + (area.h - tile * run.rows) / 2;
+  // blank parchment where you have not been
+  rr(ox - 4, oy - 4, tile * run.cols + 8, tile * run.rows + 8, 6);
+  ctx.fillStyle = "rgba(122,90,44,0.16)"; ctx.fill();
+  ctx.strokeStyle = "rgba(122,90,44,0.5)"; ctx.lineWidth = 1.2; ctx.stroke();
+  for (let cy = 0; cy < run.rows; cy++) for (let cx = 0; cx < run.cols; cx++) {
+    const px = ox + cx * tile, py = oy + cy * tile;
+    if (!run.explored.has(key2(cx, cy))) {
+      ctx.fillStyle = "rgba(122,90,44,0.07)";
+      ctx.beginPath(); ctx.arc(px + tile / 2, py + tile / 2, Math.max(0.7, tile * 0.045), 0, 6.29); ctx.fill();
+      continue;
+    }
+    ctx.fillStyle = "rgba(255,248,224,0.75)";
+    ctx.fillRect(px, py, tile, tile);
+    const c = run.cells[cy][cx];
+    ctx.strokeStyle = "#5d4726";
+    ctx.lineWidth = Math.max(1.4, tile * 0.16);
+    ctx.lineCap = "round";
+    ctx.beginPath();
+    if (c.n) { ctx.moveTo(px, py); ctx.lineTo(px + tile, py); }
+    if (c.s) { ctx.moveTo(px, py + tile); ctx.lineTo(px + tile, py + tile); }
+    if (c.w) { ctx.moveTo(px, py); ctx.lineTo(px, py + tile); }
+    if (c.e) { ctx.moveTo(px + tile, py); ctx.lineTo(px + tile, py + tile); }
+    ctx.stroke();
+  }
+  // trail of light you have walked (recent steps only, fading back)
+  const trailFrom = Math.max(0, run.trail.length - 80);
+  for (let i = trailFrom; i < run.trail.length; i++) {
+    const cell = run.trail[i];
+    const fade = 0.12 + 0.5 * ((i - trailFrom) / Math.max(1, run.trail.length - trailFrom));
+    ctx.fillStyle = "rgba(217,143,62," + fade + ")";
+    ctx.beginPath();
+    ctx.arc(ox + (cell.x + 0.5) * tile, oy + (cell.y + 0.5) * tile, Math.max(1.1, tile * 0.1), 0, 6.29);
+    ctx.fill();
+  }
+  const mark = (cx, cy, draw) => draw(ox + (cx + 0.5) * tile, oy + (cy + 0.5) * tile);
+  for (const shrine of run.shrines) {
+    if (!run.explored.has(key2(shrine.x, shrine.y))) continue;
+    mark(shrine.x, shrine.y, (mx, my) => {
+      ctx.beginPath(); ctx.arc(mx, my, Math.max(5, tile * 0.42), 0, 6.29);
+      ctx.fillStyle = shrine.lit ? shrine.kind.color : "rgba(255,248,224,0.9)"; ctx.fill();
+      ctx.strokeStyle = "#5d4726"; ctx.lineWidth = 1.3; ctx.stroke();
+      drawGlyph(shrine.kind.glyph, mx, my, Math.max(3.4, tile * 0.26), shrine.lit ? "#4a3a22" : "#8a6d3c");
+    });
+  }
+  for (const rune of run.runes) {
+    if (rune.got || !run.explored.has(key2(rune.x, rune.y))) continue;
+    mark(rune.x, rune.y, (mx, my) => {
+      ctx.fillStyle = "#1d8a76";
+      ctx.beginPath();
+      ctx.moveTo(mx, my - tile * 0.26); ctx.lineTo(mx + tile * 0.19, my);
+      ctx.lineTo(mx, my + tile * 0.26); ctx.lineTo(mx - tile * 0.19, my);
+      ctx.closePath(); ctx.fill();
+    });
+  }
+  for (const gate of run.gates) {
+    if (gate.open) continue;
+    if (!run.explored.has(key2(gate.ax, gate.ay)) && !run.explored.has(key2(gate.bx, gate.by))) continue;
+    const mx = ox + ((gate.ax + gate.bx) / 2 + 0.5) * tile;
+    const my = oy + ((gate.ay + gate.by) / 2 + 0.5) * tile;
+    ctx.fillStyle = "#a8742a";
+    ctx.fillRect(mx - tile * 0.3, my - tile * 0.13, tile * 0.6, tile * 0.26);
+  }
+  // the gate out is always marked — a way out worth finding
+  mark(run.exit.x, run.exit.y, (mx, my) => {
+    const pulse = 0.5 + 0.5 * Math.sin(t * 2.4);
+    glowDot(mx, my, tile * (1 + pulse * 0.5), "rgba(255,190,100,0.95)", 0.55);
+    ctx.beginPath(); ctx.arc(mx, my, Math.max(6, tile * 0.46), 0, 6.29);
+    ctx.fillStyle = "#e8a94e"; ctx.fill();
+    ctx.strokeStyle = "#6e5226"; ctx.lineWidth = 1.6; ctx.stroke();
+    drawGlyph("star", mx, my, Math.max(3.6, tile * 0.28), "#fff7dd");
+  });
+  mark(run.start.x, run.start.y, (mx, my) => {
+    ctx.fillStyle = "#5d4726";
+    ctx.beginPath(); ctx.arc(mx, my, Math.max(2.4, tile * 0.17), 0, 6.29); ctx.fill();
+  });
+  // keeper dot with a soft ring
+  const kx = ox + run.px * tile, ky = oy + run.py * tile;
+  ctx.strokeStyle = "rgba(29,90,94,0.65)"; ctx.lineWidth = 1.6;
+  ctx.beginPath(); ctx.arc(kx, ky, Math.max(6, tile * 0.44) + Math.sin(t * 3) * 1.2, 0, 6.29); ctx.stroke();
+  ctx.beginPath(); ctx.arc(kx, ky, Math.max(3.6, tile * 0.27), 0, 6.29);
+  ctx.fillStyle = "#1d5a5e"; ctx.fill();
+  ctx.strokeStyle = "#fff7dd"; ctx.lineWidth = 1.6; ctx.stroke();
+  if (big) drawMapLegend(x, y, w, h);
+  text("explored " + exploredPct(run) + "%  ·  " + run.explored.size + " of " + (run.cols * run.rows) + " cells",
+       x + w / 2, y + h - (big ? 16 : 10), big ? 16 : 12.5, PAL.parchmentInk, "center", SANS, "bold");
+  return { ox, oy, tile };
+}
+
+/* ---------------- play screen ---------------- */
+function drawBoard(run, t, dimmed) {
+  const geom = boardGeom(run, PLAY_AREA);
+  drawFloor(run, geom, t);
+  // trail of light: fading breadcrumbs along the recent walked route
+  const trailFrom = Math.max(0, run.trail.length - 70);
+  for (let i = trailFrom; i < run.trail.length; i++) {
+    const cell = run.trail[i];
+    const { x, y } = cellCentre(geom, cell.x, cell.y);
+    const fade = 0.1 + 0.45 * ((i - trailFrom) / Math.max(1, run.trail.length - trailFrom));
+    ctx.fillStyle = "rgba(255,217,143," + fade + ")";
+    ctx.beginPath(); ctx.arc(x, y, Math.max(1.5, geom.tile * 0.05), 0, 6.29); ctx.fill();
+  }
+  // click-to-walk dotted route
+  if (run.path && run.path.length > 1) {
+    ctx.save();
+    ctx.strokeStyle = "rgba(127,227,208,0.85)";
+    ctx.lineWidth = 3; ctx.lineCap = "round";
+    ctx.setLineDash([1, 11]);
+    ctx.lineDashOffset = -t * 26;
+    ctx.beginPath();
+    ctx.moveTo(geom.ox + run.px * geom.tile, geom.oy + run.py * geom.tile);
+    for (const cell of run.path) {
+      const c = cellCentre(geom, cell.x, cell.y);
+      ctx.lineTo(c.x, c.y);
+    }
+    ctx.stroke();
+    ctx.setLineDash([]);
+    const end = cellCentre(geom, run.path[run.path.length - 1].x, run.path[run.path.length - 1].y);
+    ctx.strokeStyle = "rgba(127,227,208,0.9)"; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(end.x, end.y, geom.tile * 0.3 + Math.sin(t * 4) * 2, 0, 6.29); ctx.stroke();
+    ctx.restore();
+  }
+  for (const b of run.braziers) drawBrazier(geom, b, t);
+  for (const rune of run.runes) if (!rune.got) drawRune(geom, rune, t);
+  for (const k of run.keys) if (!k.got) drawKey(geom, k, t);
+  drawWalls(run, geom, t);
+  // fog over unexplored cells (maze still faintly visible — you can
+  // plan, but the parchment map only inks where you have been)
+  for (let cy = 0; cy < run.rows; cy++) for (let cx = 0; cx < run.cols; cx++) {
+    if (run.explored.has(key2(cx, cy))) continue;
+    ctx.fillStyle = "rgba(7,22,34,0.52)";
+    ctx.fillRect(geom.ox + cx * geom.tile, geom.oy + cy * geom.tile, geom.tile + 0.5, geom.tile + 0.5);
+  }
+  // landmarks stand proud of hedges and fog so the way out always reads
+  drawExit(run, geom, t);
+  for (const shrine of run.shrines) drawShrine(run, geom, shrine, t);
+  for (const gate of run.gates) drawGate(run, geom, gate, t);
+  const kx = geom.ox + run.px * geom.tile, ky = geom.oy + run.py * geom.tile;
+  const oilFrac = clamp(run.oil / 100, 0, 1);
+  glowDot(kx, ky, geom.tile * (2.6 + oilFrac * 1.7), "rgba(255,190,100,0.9)", 0.34 + oilFrac * 0.2);
+  // darkness closes in when oil runs low — but never ends the run
+  if (oilFrac < 0.35) {
+    const g = ctx.createRadialGradient(kx, ky, geom.tile * 1.2, kx, ky, geom.tile * 6.5);
+    g.addColorStop(0, "rgba(2,8,14,0)");
+    g.addColorStop(1, "rgba(2,8,14," + (0.55 * (1 - oilFrac / 0.35)) + ")");
+    ctx.fillStyle = g;
+    ctx.fillRect(geom.ox - 12, geom.oy - 12, geom.w + 24, geom.h + 24);
+  }
+  // sparks
+  for (const sp of run.sparks) {
+    const sx = geom.ox + sp.x * geom.tile, sy = geom.oy + sp.y * geom.tile;
+    ctx.globalAlpha = clamp(1 - sp.age / sp.life, 0, 1);
+    ctx.fillStyle = sp.color;
+    ctx.beginPath(); ctx.arc(sx, sy, 2.6, 0, 6.29); ctx.fill();
+    ctx.globalAlpha = 1;
+  }
+  drawKeeper(kx, ky, geom.tile * 0.92, run.facing, run.walkPhase, run.moving, t, oilFrac);
+  // floating popups ("+1 RUNE", "SHRINE LIT +40 OIL"...)
+  for (const p of run.popups) {
+    const px = geom.ox + p.x * geom.tile;
+    const py = geom.oy + p.y * geom.tile - geom.tile * 0.9 - p.age * 34;
+    const alpha = clamp(1.25 - p.age / 1.6, 0, 1);
+    ctx.font = "bold 17px " + SANS;
+    const wdt = ctx.measureText(p.text).width + 22;
+    ctx.globalAlpha = alpha;
+    rr(px - wdt / 2, py - 17, wdt, 27, 13);
+    ctx.fillStyle = "rgba(10,30,40,0.88)"; ctx.fill();
+    ctx.strokeStyle = p.color; ctx.lineWidth = 1.3; ctx.stroke();
+    text(p.text, px, py + 2, 15, p.color, "center", SANS, "bold");
+    ctx.globalAlpha = 1;
+  }
+  if (dimmed) { ctx.fillStyle = "rgba(4,14,20,0.45)"; ctx.fillRect(0, 0, W, H); }
+  return geom;
+}
+function hudStat(x, y, label, value, color) {
+  text(label, x, y, 11, PAL.faint, "left", SANS, "bold");
+  text(value, x, y + 24, 21, color || PAL.cream, "left", SANS, "bold");
+}
+function drawHUD(run, t) {
+  panel(18, 14, 1244, 60, 16);
+  // lantern mark + depth name
+  glowDot(52, 44, 30, "rgba(255,190,100,0.95)", 0.6);
+  rr(45, 32, 14, 22, 4); ctx.fillStyle = "#ffd98f"; ctx.fill();
+  ctx.strokeStyle = "#6e5226"; ctx.lineWidth = 1.6; ctx.stroke();
+  rr(42, 27, 20, 6, 3); ctx.fillStyle = "#6e5226"; ctx.fill();
+  text("LANTERNDEEP", 72, 40, 19, PAL.cream, "left", SERIF, "bold");
+  text(run.cfg.name + " · " + run.cfg.title + " · seed " + run.seed, 72, 60, 12.5, PAL.muted, "left", SANS);
+  hudStat(352, 33, "TIME", fmtTime(run.time));
+  hudStat(442, 33, "STEPS", String(run.steps));
+  hudStat(532, 33, "SHRINES", shrinesLit(run) + " / " + run.shrines.length, PAL.amberLit);
+  hudStat(642, 33, "RUNES", run.runesGot + " / " + run.runes.length, PAL.rune);
+  hudStat(742, 33, "KEYS", String(run.keysHeld), PAL.amber);
+  hudStat(812, 33, "EXPLORED", exploredPct(run) + "%");
+  hudStat(922, 33, "SCORE", String(liveScore(run)), PAL.amberLit);
+  // oil gauge
+  text("LANTERN OIL", 1012, 33, 11, PAL.faint, "left", SANS, "bold");
+  rr(1012, 42, 118, 14, 7);
+  ctx.fillStyle = "rgba(6,18,24,0.8)"; ctx.fill();
+  const oilFrac = clamp(run.oil / 100, 0, 1);
+  if (oilFrac > 0.01) {
+    rr(1014, 44, 114 * oilFrac, 10, 5);
+    const og = ctx.createLinearGradient(1012, 0, 1130, 0);
+    og.addColorStop(0, oilFrac < 0.25 ? "#e05d4d" : "#ff9d4d");
+    og.addColorStop(1, "#ffd98f");
+    ctx.fillStyle = og; ctx.fill();
+  }
+  ctx.strokeStyle = "rgba(232,184,106,0.5)"; ctx.lineWidth = 1;
+  rr(1012, 42, 118, 14, 7); ctx.stroke();
+  text(Math.round(run.oil) + "%", 1138, 54, 13, PAL.cream, "left", SANS, "bold");
+  button("sound", 1186, 27, 34, 34, state.soundOn ? "♪" : "—", { size: 17 });
+  button("pause", 1226, 27, 34, 34, "❚❚", { size: 12 });
+}
+function drawSidePanel(run, t) {
+  const x = 966, y = 86, w = 296, h = 608;
+  drawMinimap(run, x, y, w, 292, t, false);
+  panel(x, y + 300, w, h - 300, 14);
+  const px = x + 20;
+  let py = y + 330;
+  spacedText("THE KEEPER'S ROUND", x + w / 2, py, 13, PAL.amber, "center", 2.5);
+  py += 10;
+  // objective checklist with shrine glyphs (tighter rows at 4 shrines,
+  // so Depth III still leaves room for compass, controls and button)
+  const rowH = run.shrines.length > 3 ? 22 : 25;
+  for (const shrine of run.shrines) {
+    py += rowH;
+    ctx.beginPath(); ctx.arc(px + 11, py - 6, 11, 0, 6.29);
+    ctx.fillStyle = shrine.lit ? shrine.kind.color : "rgba(29,90,94,0.7)"; ctx.fill();
+    ctx.strokeStyle = "rgba(232,184,106,0.6)"; ctx.lineWidth = 1.2; ctx.stroke();
+    drawGlyph(shrine.kind.glyph, px + 11, py - 6, 6.5, shrine.lit ? "#3d2a10" : shrine.kind.color);
+    text(shrine.name, px + 32, py, 15.5, shrine.lit ? PAL.cream : PAL.muted, "left", SERIF, shrine.lit ? "bold" : "");
+    text(shrine.lit ? "LIT" : "cold", x + w - 20, py, 12, shrine.lit ? shrine.kind.color : PAL.faint, "right", SANS, "bold");
+  }
+  py += run.shrines.length > 3 ? 23 : 26;
+  const ready = shrinesLit(run) >= run.shrines.length;
+  drawGlyph("star", px + 11, py - 6, 8, ready ? PAL.amberLit : PAL.faint);
+  text(ready ? "Slip out through the gate!" : "Then reach the glowing gate", px + 32, py, 15.5,
+       ready ? PAL.amberLit : PAL.muted, "left", SERIF, ready ? "bold" : "");
+  // compass to the nearest unlit shrine (or the gate)
+  py += 24;
+  const target = compassTarget(run);
+  const cxp = px + 26, cyp = py + 16;
+  ctx.beginPath(); ctx.arc(cxp, cyp, 25, 0, 6.29);
+  ctx.fillStyle = "rgba(6,18,24,0.75)"; ctx.fill();
+  ctx.strokeStyle = "rgba(232,184,106,0.55)"; ctx.lineWidth = 1.4; ctx.stroke();
+  text("N", cxp, cyp - 13, 10, PAL.faint, "center", SANS, "bold");
+  if (target) {
+    const ang = Math.atan2(target.y + 0.5 - run.py, target.x + 0.5 - run.px);
+    ctx.save();
+    ctx.translate(cxp, cyp); ctx.rotate(ang);
+    ctx.beginPath();
+    ctx.moveTo(19, 0); ctx.lineTo(-7, -6.5); ctx.lineTo(-3, 0); ctx.lineTo(-7, 6.5);
+    ctx.closePath();
+    ctx.fillStyle = target.color; ctx.fill();
+    ctx.restore();
+    text(target.label, px + 64, py + 12, 14.5, PAL.cream, "left", SERIF, "bold");
+    text(target.dist + " cells away · follow the needle", px + 64, py + 31, 12, PAL.muted, "left", SANS);
+  }
+  py += run.shrines.length > 3 ? 44 : 50;
+  ctx.strokeStyle = "rgba(232,184,106,0.25)";
+  ctx.beginPath(); ctx.moveTo(px, py); ctx.lineTo(x + w - 20, py); ctx.stroke();
+  py += run.shrines.length > 3 ? 18 : 22;
+  text("WASD / arrows — walk · click — pathfind", px, py, 13, PAL.muted, "left", SANS);
+  text("M map · P pause · H help · R restart", px, py + 19, 13, PAL.muted, "left", SANS);
+  button("map", x + 20, y + h - 47, w - 40, 38, "Open the parchment map  (M)", { size: 15 });
+}
+function compassTarget(run) {
+  let best = null, bestD = Infinity;
+  for (const shrine of run.shrines) {
+    if (shrine.lit) continue;
+    const d = Math.hypot(shrine.x + 0.5 - run.px, shrine.y + 0.5 - run.py);
+    if (d < bestD) { bestD = d; best = { x: shrine.x, y: shrine.y, label: shrine.name, color: shrine.kind.color, dist: Math.round(d) }; }
+  }
+  if (best) return best;
+  const d = Math.hypot(run.exit.x + 0.5 - run.px, run.exit.y + 0.5 - run.py);
+  return { x: run.exit.x, y: run.exit.y, label: "The glowing gate", color: PAL.amberLit, dist: Math.round(d) };
+}
+function drawPlay(t) {
+  const run = state.run;
+  duskBackdrop(t);
+  const geom = drawBoard(run, t, false);
+  // Screenshot staging names the brass gate the keeper is about to open.
+  if (SHOT && run.shotGate) {
+    const g = run.shotGate;
+    const gx = geom.ox + ((g.ax + g.bx) / 2 + 0.5) * geom.tile;
+    const gy = geom.oy + ((g.ay + g.by) / 2 + 0.5) * geom.tile;
+    labelChip(clamp(gx, geom.ox + 84, geom.ox + geom.w - 84),
+              Math.max(geom.oy + 24, gy - geom.tile * 1.5), "BRASS GATE", PAL.amberLit);
+  }
+  drawHUD(run, t);
+  drawSidePanel(run, t);
+  // transient message ribbon over the board's foot
+  if (run.messageT > 0) {
+    const alpha = clamp(run.messageT / 0.8, 0, 1);
+    ctx.font = "16px " + SERIF;
+    const wdt = ctx.measureText(run.message).width + 44;
+    ctx.globalAlpha = alpha;
+    rr(489 - wdt / 2, 648, wdt, 36, 18);
+    ctx.fillStyle = "rgba(10,30,40,0.92)"; ctx.fill();
+    ctx.strokeStyle = "rgba(232,184,106,0.6)"; ctx.lineWidth = 1.3; ctx.stroke();
+    text(run.message, 489, 671, 16, PAL.cream, "center", SERIF);
+    ctx.globalAlpha = 1;
+  }
+  if (run.oil <= 12 && !run.won) {
+    text("Your lantern is thirsty — braziers and shrines refill it. The dark never ends your run.",
+         489, 112, 14.5, "#ffb59d", "center", SANS, "bold");
+  }
+  fireflies(t, { x: 30, y: 100, w: 910, h: 580 }, 26, 7);
+  vignette();
+}
+/* ---------------- title / cover ---------------- */
+function drawTitle(t) {
+  duskBackdrop(t);
+  const run = state.titleRun;
+  // The maze itself is the cover art: a living vista on the right,
+  // shrines breathing, the gate beaming, the keeper mid-round.
+  const vista = { x: 596, y: 64, w: 648, h: 512 };
+  const geom = boardGeom(run, vista);
+  drawFloor(run, geom, t);
+  for (const b of run.braziers) drawBrazier(geom, b, t);
+  for (const rune of run.runes) if (!rune.got) drawRune(geom, rune, t);
+  for (const k of run.keys) if (!k.got) drawKey(geom, k, t);
+  drawWalls(run, geom, t);
+  drawExit(run, geom, t);
+  for (const shrine of run.shrines) drawShrine(run, geom, shrine, t);
+  for (const gate of run.gates) drawGate(run, geom, gate, t);
+  const kx = geom.ox + run.px * geom.tile, ky = geom.oy + run.py * geom.tile;
+  glowDot(kx, ky, geom.tile * 4.4, "rgba(255,190,100,0.9)", 0.4);
+  drawKeeper(kx, ky, geom.tile * 1.55, 1, t * 5.2, true, t, 0.85);
+  popupLabelsOnVista(run, geom, t);
+  fireflies(t, vista, 34, 13);
+
+  // Left column: title, story, choices.
+  const lx = 58;
+  glowDot(lx + 26, 104, 52, "rgba(255,190,100,0.95)", 0.55);
+  rr(lx + 17, 84, 18, 30, 5); ctx.fillStyle = "#ffd98f"; ctx.fill();
+  ctx.strokeStyle = "#6e5226"; ctx.lineWidth = 2; ctx.stroke();
+  rr(lx + 13, 76, 26, 8, 4); ctx.fillStyle = "#6e5226"; ctx.fill();
+  spacedText("A COZY MAZE EXPEDITION", lx + 58, 96, 13, PAL.amber, "left", 3.4);
+  text("Lanterndeep", lx, 168, 74, PAL.cream, "left", SERIF, "bold");
+  spacedText("T H E   S U N K E N   M A Z E", lx + 4, 202, 17, PAL.amberLit, "left", 2.2);
+  ctx.strokeStyle = "rgba(232,184,106,0.55)"; ctx.lineWidth = 1.4;
+  ctx.beginPath(); ctx.moveTo(lx + 2, 222); ctx.lineTo(lx + 452, 222); ctx.stroke();
+  drawGlyph("star", lx + 227, 222, 7, PAL.amber);
+  const story = [
+    "Dusk has flooded the hedge maze, and its three",
+    "shrines have gone cold. You are the lantern-keeper:",
+    "walk the sunken paths, relight every shrine, ink",
+    "your parchment map as you go — then slip out",
+    "through the glowing gate before the stars turn.",
+  ];
+  story.forEach((line, i) => text(line, lx + 2, 256 + i * 25, 17.5, "#d8e4dc", "left", SERIF));
+  // difficulty selector
+  text("THE ROUND", lx + 2, 402, 12, PAL.faint, "left", SANS, "bold");
+  DIFFS.forEach((d, i) => {
+    const bx = lx + i * 154;
+    const active = state.diffIndex === i;
+    state.buttons.push({ id: "diff" + i, x: bx, y: 414, w: 144, h: 46 });
+    rr(bx, 414, 144, 46, 12);
+    ctx.fillStyle = active ? "rgba(232,184,106,0.92)" : "rgba(18,48,60,0.85)";
+    ctx.fill();
+    ctx.strokeStyle = active ? "#8a5f22" : "rgba(232,184,106,0.45)";
+    ctx.lineWidth = 1.4; ctx.stroke();
+    text(d.label, bx + 72, 436, 17, active ? "#3d2a10" : PAL.cream, "center", SERIF, "bold");
+    text(d.note, bx + 72, 453, 10.5, active ? "#6e5226" : PAL.muted, "center", SANS);
+  });
+  button("begin", lx, 480, 296, 56, "Begin the descent  →", { primary: true, size: 21 });
+  button("daily", lx + 312, 480, 142, 56, "Daily maze", { size: 17 });
+  text("WASD / arrows or click-to-walk · M map · no fail state, only dusk",
+       lx + 2, 566, 13.5, PAL.muted, "left", SANS);
+  // depth cards quantify the descent
+  DEPTHS.forEach((d, i) => {
+    const cx = lx + i * 154;
+    panel(cx, 584, 144, 62, 12);
+    text(d.name.toUpperCase(), cx + 72, 606, 12, PAL.amber, "center", SANS, "bold");
+    text(d.title.replace("The ", ""), cx + 72, 626, 14.5, PAL.cream, "center", SERIF, "bold");
+    text(d.cols + "×" + d.rows + " · " + d.shrines + " shrines", cx + 72, 642, 11.5, PAL.muted, "center", SANS);
+  });
+  // bottom strip: the whole game, counted
+  rr(0, H - 40, W, 40, 0);
+  ctx.fillStyle = "rgba(6,18,26,0.92)"; ctx.fill();
+  ctx.strokeStyle = "rgba(232,184,106,0.4)"; ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.moveTo(0, H - 40); ctx.lineTo(W, H - 40); ctx.stroke();
+  spacedText("3 DEPTHS + ENDLESS DESCENT  ·  4 SHRINE BLESSINGS  ·  BRASS KEYS & GATES  ·  FOG-OF-WAR MAP  ·  DAILY MAZE  ·  TIMED & COUNTED",
+             W / 2, H - 14, 13, PAL.amberLit, "center", 0.8);
+  vignette();
+}
+function popupLabelsOnVista(run, geom, t) {
+  // Two floating labels so the cover shows the game's feedback language.
+  const shrine = run.shrines.find(s => s.lit) || run.shrines[0];
+  const sc = cellCentre(geom, shrine.x, shrine.y);
+  // Park the chip left of the shrine: centred above it, it collided
+  // with the exit gate's "shrines sleep" caption in the top-right.
+  labelChip(clamp(sc.x - geom.tile * 2.9, geom.ox + 104, geom.ox + geom.w - 104),
+            Math.max(56, sc.y - geom.tile * 1.15), "SHRINE LIT  +40 OIL", shrine.kind.color);
+  const kx = geom.ox + run.px * geom.tile, ky = geom.oy + run.py * geom.tile;
+  labelChip(kx + geom.tile * 0.4, Math.max(56, ky - geom.tile * 1.5), "+1 RUNE", PAL.rune);
+}
+function labelChip(x, y, str, color) {
+  ctx.font = "bold 14px " + SANS;
+  const wdt = ctx.measureText(str).width + 24;
+  rr(x - wdt / 2, y - 15, wdt, 27, 13);
+  ctx.fillStyle = "rgba(10,30,40,0.9)"; ctx.fill();
+  ctx.strokeStyle = color; ctx.lineWidth = 1.4; ctx.stroke();
+  text(str, x, y + 3, 14, color, "center", SANS, "bold");
+}
+
+/* ---------------- parchment map screen ---------------- */
+function drawMapScreen(t) {
+  const run = state.run;
+  duskBackdrop(t);
+  drawBoard(run, t, true);
+  // big parchment map, left
+  drawMinimap(run, 44, 52, 716, 616, t, true);
+  // right column: shrine cards + run ledger
+  const x = 788, w = 448;
+  panel(x, 52, w, 616, 16);
+  spacedText("SHRINE LEDGER", x + w / 2, 92, 15, PAL.amber, "center", 3);
+  let py = 112;
+  // Four shrines (Depth III+) get shorter cards so the ledger below
+  // still clears the Back button.
+  const cardH = run.shrines.length > 3 ? 54 : 66;
+  for (const shrine of run.shrines) {
+    rr(x + 22, py, w - 44, cardH, 12);
+    ctx.fillStyle = shrine.lit ? "rgba(43,122,118,0.35)" : "rgba(10,30,40,0.65)";
+    ctx.fill();
+    ctx.strokeStyle = shrine.lit ? shrine.kind.color : "rgba(232,184,106,0.3)";
+    ctx.lineWidth = 1.4; ctx.stroke();
+    const midY = py + cardH / 2;
+    ctx.beginPath(); ctx.arc(x + 62, midY, cardH > 60 ? 22 : 19, 0, 6.29);
+    ctx.fillStyle = shrine.lit ? shrine.kind.color : "rgba(29,90,94,0.8)"; ctx.fill();
+    ctx.strokeStyle = "rgba(255,247,221,0.6)"; ctx.stroke();
+    drawGlyph(shrine.kind.glyph, x + 62, midY, cardH > 60 ? 12 : 10.5, shrine.lit ? "#3d2a10" : shrine.kind.color);
+    text(shrine.name, x + 100, midY - 4, 19, PAL.cream, "left", SERIF, "bold");
+    text(shrine.lit ? shrine.kind.blessing : "Cold — walk to it and stand in its light",
+         x + 100, midY + 18, 13, shrine.lit ? shrine.kind.color : PAL.muted, "left", SANS);
+    text(shrine.lit ? "LIT" : "COLD", x + w - 42, midY - 4, 13,
+         shrine.lit ? shrine.kind.color : PAL.faint, "right", SANS, "bold");
+    py += cardH + 10;
+  }
+  py += 2;
+  spacedText("RUN LEDGER", x + w / 2, py + 16, 15, PAL.amber, "center", 3);
+  py += run.shrines.length > 3 ? 34 : 38;
+  const rows = [
+    ["Depth", run.cfg.name + " — " + run.cfg.title],
+    ["Seed", String(run.seed)],
+    ["Time", fmtTime(run.time) + "   (par " + fmtTime(run.cfg.par) + ")"],
+    ["Steps walked", String(run.steps)],
+    ["Cells explored", run.explored.size + " / " + (run.cols * run.rows) + "  (" + exploredPct(run) + "%)"],
+    ["Runes gathered", run.runesGot + " / " + run.runes.length],
+    ["Brass keys held", String(run.keysHeld)],
+    ["Lantern oil", Math.round(run.oil) + "%"],
+    ["Score so far", String(liveScore(run))],
+  ];
+  const ledgerRowH = run.shrines.length > 3 ? 22 : 24;
+  rows.forEach(([label, value], i) => {
+    const ry = py + i * ledgerRowH;
+    if (i % 2 === 0) { ctx.fillStyle = "rgba(232,184,106,0.06)"; ctx.fillRect(x + 22, ry - 17, w - 44, ledgerRowH + 1); }
+    text(label, x + 36, ry, 14.5, PAL.muted, "left", SANS);
+    text(value, x + w - 36, ry, 14.5, PAL.cream, "right", SANS, "bold");
+  });
+  button("back", x + 22, 52 + 616 - 62, w - 44, 44, "Back to the maze  (M)", { primary: true, size: 17 });
+  vignette();
+}
+
+/* ---------------- victory screen ---------------- */
+function drawWin(t) {
+  const run = state.run;
+  duskBackdrop(t);
+  drawBoard(run, t, true);
+  fireflies(t, { x: 40, y: 80, w: 1200, h: 560 }, 40, 29);
+  const x = 330, y = 58, w = 620, h = 604;
+  panel(x, y, w, h, 20);
+  glowDot(x + w / 2, y + 86, 120, "rgba(255,205,110,0.95)", 0.55);
+  drawGlyph("star", x + w / 2, y + 78, 30, PAL.amberLit);
+  spacedText(run.cfg.name.toUpperCase() + " COMPLETE", x + w / 2, y + 138, 15, PAL.amber, "center", 3.4);
+  text("The gate sighs open", x + w / 2, y + 182, 42, PAL.cream, "center", SERIF, "bold");
+  text("Every shrine burns again, and the dusk lets you pass.", x + w / 2, y + 212, 16.5, PAL.muted, "center", SERIF);
+  // grade medallion
+  const gx = x + 128, gy = y + 316;
+  ctx.beginPath(); ctx.arc(gx, gy, 66, 0, 6.29);
+  const mg = ctx.createRadialGradient(gx - 18, gy - 22, 8, gx, gy, 70);
+  mg.addColorStop(0, "#ffe9b8"); mg.addColorStop(0.7, "#e8b86a"); mg.addColorStop(1, "#b57f34");
+  ctx.fillStyle = mg; ctx.fill();
+  ctx.strokeStyle = "#8a5f22"; ctx.lineWidth = 3; ctx.stroke();
+  ctx.beginPath(); ctx.arc(gx, gy, 55, 0, 6.29);
+  ctx.strokeStyle = "rgba(110,82,38,0.65)"; ctx.lineWidth = 1.6; ctx.stroke();
+  text(run.grade, gx, gy + 30, 84, "#4a3312", "center", SERIF, "bold");
+  text("KEEPER'S GRADE", gx, gy + 92, 12, PAL.amber, "center", SANS, "bold");
+  // stat grid
+  const best = bestTime(run.depth);
+  const stats = [
+    ["Time", fmtTime(run.time), "par " + fmtTime(run.cfg.par)],
+    ["Steps", String(run.steps), "cells walked"],
+    ["Explored", exploredPct(run) + "%", run.explored.size + " cells inked"],
+    ["Runes", run.runesGot + " / " + run.runes.length, "gathered"],
+    ["Shrines", shrinesLit(run) + " / " + run.shrines.length, "relit"],
+    ["Best time", best !== null ? fmtTime(best) : fmtTime(run.time), run.cfg.name],
+  ];
+  stats.forEach(([label, value, note], i) => {
+    const col = i % 3, row = Math.floor(i / 3);
+    const sx = x + 252 + col * 122, sy = y + 262 + row * 96;
+    text(label.toUpperCase(), sx, sy, 11.5, PAL.faint, "left", SANS, "bold");
+    text(value, sx, sy + 32, 30, PAL.cream, "left", SANS, "bold");
+    text(note, sx, sy + 52, 12, PAL.muted, "left", SANS);
+  });
+  // blessings earned, as chips
+  let chipX = x + 44;
+  const chipY = y + 448;
+  text("BLESSINGS CARRIED OUT", x + 44, chipY - 14, 11.5, PAL.faint, "left", SANS, "bold");
+  for (const shrine of run.shrines) {
+    ctx.font = "bold 13.5px " + SANS;
+    const label = shrine.kind.kind + " blessing";
+    const wdt = ctx.measureText(label).width + 44;
+    rr(chipX, chipY, wdt, 32, 16);
+    ctx.fillStyle = "rgba(10,30,40,0.8)"; ctx.fill();
+    ctx.strokeStyle = shrine.kind.color; ctx.lineWidth = 1.4; ctx.stroke();
+    drawGlyph(shrine.kind.glyph, chipX + 19, chipY + 16, 8, shrine.kind.color);
+    text(label, chipX + 34, chipY + 21, 13.5, PAL.cream, "left", SANS, "bold");
+    chipX += wdt + 12;
+  }
+  text("FINAL SCORE  " + run.finalScore, x + w / 2, y + 524, 21, PAL.amberLit, "center", SANS, "bold");
+  const nextCfg = depthConfig(run.depth + 1);
+  button("next", x + 44, y + h - 66, 300, 48,
+         "Descend to " + nextCfg.name + "  →", { primary: true, size: 18 });
+  button("replay", x + 358, y + h - 66, 104, 48, "Replay", { size: 16 });
+  button("title", x + 474, y + h - 66, 102, 48, "Title", { size: 16 });
+  drawDescentLadder(run, t);
+  vignette();
+}
+// Right-hand ladder on the victory screen: the keeper, and the next
+// three depths counted out — including the endless descent beyond III.
+function drawDescentLadder(run, t) {
+  const x = 966, y = 58, w = 282, h = 604;
+  panel(x, y, w, h, 20);
+  spacedText("THE DESCENT AHEAD", x + w / 2, y + 42, 14, PAL.amber, "center", 2.6);
+  glowDot(x + w / 2, y + 126, 92, "rgba(255,190,100,0.9)", 0.42);
+  drawKeeper(x + w / 2, y + 130, 64, 1, t * 5.2, true, t, 0.85);
+  text("The keeper rests — briefly.", x + w / 2, y + 202, 15, PAL.muted, "center", SERIF);
+  const notes = [
+    "the cloister floods deeper",
+    "four shrines — Rose waits below",
+    "endless: ever larger, ever darker",
+  ];
+  for (let i = 0; i < 3; i++) {
+    const cfg = depthConfig(run.depth + 1 + i);
+    const cy = y + 216 + i * 108;
+    rr(x + 20, cy, w - 40, 96, 14);
+    ctx.fillStyle = i === 0 ? "rgba(43,122,118,0.38)" : "rgba(10,30,40,0.65)";
+    ctx.fill();
+    ctx.strokeStyle = i === 0 ? "rgba(255,217,143,0.75)" : "rgba(232,184,106,0.32)";
+    ctx.lineWidth = 1.4; ctx.stroke();
+    text(cfg.name.toUpperCase() + (i === 0 ? "  ·  NEXT" : ""), x + 38, cy + 28, 12, PAL.amber, "left", SANS, "bold");
+    text(cfg.title, x + 38, cy + 54, 19, PAL.cream, "left", SERIF, "bold");
+    text(cfg.cols + "×" + cfg.rows + " · " + cfg.shrines + " shrines · par " + fmtTime(cfg.par),
+         x + 38, cy + 74, 12.5, PAL.muted, "left", SANS);
+    text(run.depth + 1 + i > DEPTHS.length ? notes[2] : notes[Math.min(i + run.depth - 1, 1)],
+         x + 38, cy + 90, 12.5, PAL.faint, "left", SERIF);
+  }
+  text("Rose blessing: runes worth double", x + w / 2, y + h - 42, 13.5, "#f0a3bc", "center", SANS, "bold");
+  text("brass keys · brass gates · no fail state", x + w / 2, y + h - 20, 12, PAL.muted, "center", SANS);
+}
+
+/* ---------------- overlays ---------------- */
+function drawOverlay(t) {
+  ctx.fillStyle = "rgba(4,14,20,0.62)";
+  ctx.fillRect(0, 0, W, H);
+  const x = 390, y = 128, w = 500, h = state.overlay === "help" ? 470 : 330;
+  panel(x, y, w, h, 18);
+  if (state.overlay === "pause") {
+    spacedText("PAUSED", x + w / 2, y + 74, 16, PAL.amber, "center", 4);
+    text("The lantern waits", x + w / 2, y + 122, 36, PAL.cream, "center", SERIF, "bold");
+    text("Time " + fmtTime(state.run.time) + " · " + state.run.steps + " steps · " +
+         shrinesLit(state.run) + "/" + state.run.shrines.length + " shrines lit",
+         x + w / 2, y + 156, 15.5, PAL.muted, "center", SANS);
+    button("resume", x + 90, y + 190, w - 180, 50, "Keep walking  (P)", { primary: true, size: 18 });
+    button("restart", x + 90, y + 254, w - 180, 44, "Restart this depth  (R)", { size: 16 });
+  } else {
+    spacedText("HOW TO KEEP THE LIGHT", x + w / 2, y + 62, 15, PAL.amber, "center", 3);
+    const lines = [
+      ["Walk", "WASD or arrow keys — smooth, hedges are soft walls"],
+      ["Pathfind", "Click any cell and the keeper walks the dotted route"],
+      ["Shrines", "Stand in a cold shrine's light to relight it (+oil, blessing)"],
+      ["The gate", "Opens only when every shrine burns — then walk out"],
+      ["Map", "M — parchment inks in only where you have walked"],
+      ["Oil", "Drains slowly; braziers, runes and shrines refill it"],
+      ["Keys", "Brass keys open gates that guard shortcuts"],
+      ["No fail", "An empty lantern only dims — the dark never ends a run"],
+    ];
+    lines.forEach(([a, b], i) => {
+      const ly = y + 108 + i * 36;
+      text(a, x + 44, ly, 15.5, PAL.amberLit, "left", SERIF, "bold");
+      text(b, x + 128, ly, 14.5, "#d8e4dc", "left", SANS);
+    });
+    button("resume", x + 90, y + h - 70, w - 180, 48, "Back to the maze  (H)", { primary: true, size: 17 });
+  }
+}
+/* ---------------- simulation ---------------- */
+const keysDown = new Set();
+function wallRects(run, geom) {
+  // Collision boxes for every hedge segment, in cell units.
+  const wt = 0.32, rects = [];
+  for (let y = 0; y < run.rows; y++) for (let x = 0; x < run.cols; x++) {
+    const c = run.cells[y][x];
+    if (c.n) rects.push({ x: x - wt / 2, y: y - wt / 2, w: 1 + wt, h: wt });
+    if (c.w) rects.push({ x: x - wt / 2, y: y - wt / 2, w: wt, h: 1 + wt });
+    if (x === run.cols - 1 && c.e) rects.push({ x: x + 1 - wt / 2, y: y - wt / 2, w: wt, h: 1 + wt });
+    if (y === run.rows - 1 && c.s) rects.push({ x: x - wt / 2, y: y + 1 - wt / 2, w: 1 + wt, h: wt });
+  }
+  for (const gate of run.gates) {
+    if (gate.open) continue;
+    const mx = (gate.ax + gate.bx) / 2 + 0.5, my = (gate.ay + gate.by) / 2 + 0.5;
+    if (gate.ay === gate.by) rects.push({ x: mx - wt / 2, y: my - 0.5, w: wt, h: 1 });
+    else rects.push({ x: mx - 0.5, y: my - wt / 2, w: 1, h: wt });
+  }
+  return rects;
+}
+function collides(rects, px, py, r) {
+  for (const rect of rects) {
+    const cx = clamp(px, rect.x, rect.x + rect.w);
+    const cy = clamp(py, rect.y, rect.y + rect.h);
+    if (dist2(px, py, cx, cy) < r * r) return true;
+  }
+  return false;
+}
+function updatePlay(dt) {
+  const run = state.run;
+  if (state.overlay || run.won) return;
+  run.time += dt;
+  run.oil = clamp(run.oil - run.diff.oilDrain * dt, 0, 100);
+  if (run.messageT > 0) run.messageT -= dt;
+  for (const gate of run.gates) if (gate.open && gate.openT < 1) gate.openT += dt * 1.6;
+  // desired velocity from keys, else follow the clicked route
+  let vx = 0, vy = 0;
+  if (keysDown.has("left")) vx -= 1;
+  if (keysDown.has("right")) vx += 1;
+  if (keysDown.has("up")) vy -= 1;
+  if (keysDown.has("down")) vy += 1;
+  if (vx || vy) run.path = null;
+  else if (run.path && run.path.length) {
+    const target = run.path[0];
+    const dx = target.x + 0.5 - run.px, dy = target.y + 0.5 - run.py;
+    if (Math.hypot(dx, dy) < 0.09) run.path.shift();
+    else { vx = dx; vy = dy; }
+    if (!run.path.length) run.path = null;
+  }
+  const len = Math.hypot(vx, vy);
+  run.moving = len > 0.01;
+  if (run.moving) {
+    const speed = (run.oil <= 0 ? 2.5 : 3.35) * dt / len;
+    const rects = wallRects(run);
+    const r = 0.27;
+    const nx = run.px + vx * speed;
+    if (!collides(rects, nx, run.py, r)) run.px = nx;
+    const ny = run.py + vy * speed;
+    if (!collides(rects, run.px, ny, r)) run.py = ny;
+    if (Math.abs(vx) > 0.05) run.facing = vx > 0 ? 1 : -1;
+    const before = run.walkPhase;
+    run.walkPhase += dt * 10.5;
+    if (Math.floor(before / Math.PI) !== Math.floor(run.walkPhase / Math.PI)) AudioBox.step();
+  }
+  const cellX = clamp(Math.floor(run.px), 0, run.cols - 1);
+  const cellY = clamp(Math.floor(run.py), 0, run.rows - 1);
+  const cellK = key2(cellX, cellY);
+  if (cellK !== run.lastCell) {
+    run.lastCell = cellK;
+    run.steps++;
+    if (!run.trail.length || key2(run.trail[run.trail.length - 1].x, run.trail[run.trail.length - 1].y) !== cellK) {
+      run.trail.push({ x: cellX, y: cellY });
+      if (run.trail.length > 420) run.trail.shift();
+    }
+  }
+  revealAround(run, run.px, run.py);
+  // pickups & landmarks, by gentle proximity
+  for (const rune of run.runes) {
+    if (!rune.got && dist2(run.px, run.py, rune.x + 0.5, rune.y + 0.5) < 0.3) {
+      rune.got = true; run.runesGot++;
+      run.oil = clamp(run.oil + 8, 0, 100);
+      if (run.runeDouble) run.scoreBonus += 50;
+      popup(run, rune.x + 0.5, rune.y + 0.5, "+1 RUNE  +8 OIL", PAL.rune);
+      burst(run, rune.x + 0.5, rune.y + 0.5, PAL.rune, 12);
+      AudioBox.chime(run.runesGot);
+    }
+  }
+  for (const k of run.keys) {
+    if (!k.got && dist2(run.px, run.py, k.x + 0.5, k.y + 0.5) < 0.3) {
+      k.got = true; run.keysHeld++;
+      popup(run, k.x + 0.5, k.y + 0.5, "+1 BRASS KEY", PAL.amberLit);
+      burst(run, k.x + 0.5, k.y + 0.5, PAL.amberLit, 12);
+      AudioBox.key();
+    }
+  }
+  for (const b of run.braziers) {
+    if (!b.used && dist2(run.px, run.py, b.x + 0.5, b.y + 0.5) < 0.42) {
+      b.used = true;
+      run.oil = clamp(run.oil + 30, 0, 100);
+      popup(run, b.x + 0.5, b.y + 0.5, "BRAZIER  +30 OIL", PAL.ember);
+      burst(run, b.x + 0.5, b.y + 0.5, PAL.ember, 14);
+      AudioBox.tone(392, 0.8, 0.05, "triangle");
+    }
+  }
+  for (const shrine of run.shrines) {
+    if (!shrine.lit && dist2(run.px, run.py, shrine.x + 0.5, shrine.y + 0.5) < 0.55) {
+      shrine.lit = true;
+      run.blessings.push(shrine.kind.kind);
+      if (shrine.kind.kind === "Ember") run.oil = clamp(run.oil + 40, 0, 100);
+      if (shrine.kind.kind === "Tide") run.revealRadius += 0.85;
+      if (shrine.kind.kind === "Star") run.scoreBonus += 150;
+      if (shrine.kind.kind === "Rose") run.runeDouble = true;
+      popup(run, shrine.x + 0.5, shrine.y + 0.5,
+            "SHRINE LIT" + (shrine.kind.kind === "Ember" ? "  +40 OIL" : "  ·  " + shrine.kind.kind.toUpperCase() + " BLESSING"),
+            shrine.kind.color);
+      burst(run, shrine.x + 0.5, shrine.y + 0.5, shrine.kind.color, 26);
+      revealAround(run, run.px, run.py);
+      AudioBox.shrine();
+      const left = run.shrines.length - shrinesLit(run);
+      say(run, left > 0
+        ? shrine.name + " burns again — " + left + " shrine" + (left > 1 ? "s" : "") + " still cold"
+        : "Every shrine burns — the gate is open. Walk out into the starlight!");
+    }
+  }
+  for (const gate of run.gates) {
+    if (gate.open) continue;
+    const mx = (gate.ax + gate.bx) / 2 + 0.5, my = (gate.ay + gate.by) / 2 + 0.5;
+    if (dist2(run.px, run.py, mx, my) < 0.55) {
+      if (run.keysHeld > 0) {
+        gate.open = true; gate.openT = 0; run.keysHeld--;
+        popup(run, mx, my, "GATE OPENED  −1 KEY", PAL.amberLit);
+        burst(run, mx, my, PAL.amberLit, 16);
+        AudioBox.gate();
+      } else if (run.messageT <= 0) {
+        say(run, "A brass gate — it wants a key. Runes glint where keys sleep.");
+      }
+    }
+  }
+  if (dist2(run.px, run.py, run.exit.x + 0.5, run.exit.y + 0.5) < 0.36) {
+    if (shrinesLit(run) >= run.shrines.length) winRun();
+    else if (run.messageT <= 0) {
+      const left = run.shrines.length - shrinesLit(run);
+      say(run, "The gate sleeps — " + left + " shrine" + (left > 1 ? "s" : "") + " still cold. Follow the compass needle.");
+    }
+  }
+  for (const p of run.popups) p.age += dt;
+  run.popups = run.popups.filter(p => p.age < 1.9);
+  for (const sp of run.sparks) {
+    sp.age += dt; sp.x += sp.vx * dt; sp.y += sp.vy * dt; sp.vy += dt * 0.55;
+  }
+  run.sparks = run.sparks.filter(sp => sp.age < sp.life);
+}
+function winRun() {
+  const run = state.run;
+  run.won = true;
+  run.finalScore = liveScore(run) + 500 + Math.round(run.oil) * 2;
+  const timeRatio = Math.min(1.15, run.cfg.par / Math.max(1, run.time));
+  const merit = timeRatio * 0.55 + (run.runesGot / Math.max(1, run.runes.length)) * 0.25 + exploredPct(run) / 100 * 0.2;
+  run.grade = merit >= 0.92 ? "S" : merit >= 0.74 ? "A" : merit >= 0.55 ? "B" : "C";
+  saveBest(run.depth, run.time);
+  burst(run, run.exit.x + 0.5, run.exit.y + 0.5, PAL.amberLit, 34);
+  AudioBox.win();
+  state.screen = "win";
+}
+
+/* ---------------- input ---------------- */
+function canvasPos(evt) {
+  const rect = canvas.getBoundingClientRect();
+  return {
+    x: (evt.clientX - rect.left) * (W / rect.width),
+    y: (evt.clientY - rect.top) * (H / rect.height),
+  };
+}
+canvas.addEventListener("pointermove", evt => {
+  const p = canvasPos(evt);
+  const hit = state.buttons.find(b => p.x >= b.x && p.x <= b.x + b.w && p.y >= b.y && p.y <= b.y + b.h);
+  state.hover = hit ? hit.id : null;
+  canvas.style.cursor = hit || state.screen === "play" ? "pointer" : "default";
+});
+canvas.addEventListener("pointerdown", evt => {
+  AudioBox.ensure();
+  if (AudioBox.ctx && AudioBox.ctx.state === "suspended") AudioBox.ctx.resume();
+  const p = canvasPos(evt);
+  const hit = state.buttons.find(b => p.x >= b.x && p.x <= b.x + b.w && p.y >= b.y && p.y <= b.y + b.h);
+  if (hit) { activate(hit.id); return; }
+  if (state.screen === "play" && !state.overlay) {
+    const run = state.run;
+    const geom = boardGeom(run, PLAY_AREA);
+    const cx = Math.floor((p.x - geom.ox) / geom.tile);
+    const cy = Math.floor((p.y - geom.oy) / geom.tile);
+    if (cx >= 0 && cy >= 0 && cx < run.cols && cy < run.rows) {
+      const sx = clamp(Math.floor(run.px), 0, run.cols - 1);
+      const sy = clamp(Math.floor(run.py), 0, run.rows - 1);
+      const path = findPath(run, sx, sy, cx, cy);
+      if (path && path.length > 1) {
+        run.path = path.slice(1);
+        run.pathTarget = { x: cx, y: cy };
+        AudioBox.tone(880, 0.25, 0.03, "sine");
+      } else if (path) {
+        say(run, "Already here — the lantern approves.");
+      } else {
+        say(run, "No path there yet — a brass gate may be barring the way.");
+      }
+    }
+  }
+});
+function activate(id) {
+  const run = state.run;
+  if (id.startsWith("diff")) { state.diffIndex = parseInt(id.slice(4), 10); AudioBox.tone(660, 0.3, 0.04, "sine"); return; }
+  switch (id) {
+    case "begin": startRun(1, (Math.random() * 900000000 + 100000) | 0); break;
+    case "daily": startRun(1, dailySeed()); say(state.run, "The daily maze — same seed for every keeper today"); break;
+    case "map": if (state.screen === "play") state.screen = "map"; break;
+    case "back": state.screen = "play"; break;
+    case "pause": state.overlay = state.overlay === "pause" ? null : "pause"; break;
+    case "resume": state.overlay = null; break;
+    case "restart": startRun(run.depth, run.seed); break;
+    case "sound":
+      state.soundOn = !state.soundOn;
+      if (state.soundOn) AudioBox.ensure();
+      if (AudioBox.master) AudioBox.master.gain.value = state.soundOn ? 0.5 : 0;
+      break;
+    case "next": startRun(run.depth + 1, (run.seed * 31 + run.depth * 7919) % 900000000 + 100000); break;
+    case "replay": startRun(run.depth, run.seed); break;
+    case "title":
+      state.screen = "title"; state.overlay = null;
+      state.titleRun = makeTitleRun((Math.random() * 900000 + 10000) | 0);
+      break;
+  }
+}
+const KEYMAP = {
+  ArrowLeft: "left", KeyA: "left", ArrowRight: "right", KeyD: "right",
+  ArrowUp: "up", KeyW: "up", ArrowDown: "down", KeyS: "down",
+};
+window.addEventListener("keydown", evt => {
+  AudioBox.ensure();
+  if (KEYMAP[evt.code]) { keysDown.add(KEYMAP[evt.code]); evt.preventDefault(); return; }
+  if (evt.repeat) return;
+  const run = state.run;
+  switch (evt.code) {
+    case "Enter": case "Space":
+      if (state.screen === "title") activate("begin");
+      else if (state.screen === "win") activate("next");
+      evt.preventDefault();
+      break;
+    case "KeyM":
+      if (state.screen === "play") state.screen = "map";
+      else if (state.screen === "map") state.screen = "play";
+      break;
+    case "KeyP": case "Escape":
+      if (state.screen === "play") state.overlay = state.overlay === "pause" ? null : "pause";
+      else if (state.screen === "map") state.screen = "play";
+      break;
+    case "KeyH":
+      if (state.screen === "play") state.overlay = state.overlay === "help" ? null : "help";
+      break;
+    case "KeyR":
+      if (run && (state.screen === "play" || state.screen === "map")) startRun(run.depth, run.seed);
+      break;
+  }
+});
+window.addEventListener("keyup", evt => {
+  if (KEYMAP[evt.code]) keysDown.delete(KEYMAP[evt.code]);
+});
+window.addEventListener("blur", () => keysDown.clear());
+
+/* ---------------- title vista & screenshot scenes ---------------- */
+function makeTitleRun(seed) {
+  const run = newRun(1, seed, 1);
+  // Pose the keeper mid-round: partway along the road to the first shrine.
+  const field = bfsField(run.cells, run.cols, run.rows, run.start.x, run.start.y, null);
+  const target = run.shrines[0];
+  const path = pathFromParents(field.parent, run.start.x, run.start.y, target.x, target.y) || [run.start];
+  const at = path[Math.min(path.length - 1, Math.floor(path.length * 0.55))];
+  run.px = at.x + 0.5; run.py = at.y + 0.5;
+  run.shrines[0].lit = true;
+  run.runes.slice(0, 3).forEach(r => { r.got = true; });
+  run.trail = path.slice(0, Math.floor(path.length * 0.55));
+  revealAround(run, run.px, run.py);
+  return run;
+}
+// Deterministic staged scenes for screenshots: ?shot=cover|play|map|win
+// Every number on screen is set explicitly; animation time is frozen.
+function stageShot(kind) {
+  state.t = 12.34;
+  if (kind === "cover") {
+    state.titleRun = makeTitleRun(SHOT_SEED);
+    state.screen = "title";
+    return;
+  }
+  // Play/map stage a late Depth III round (4 shrines incl. Rose);
+  // the win scene stays Depth I so its ladder can preview II–IV+.
+  const depth = kind === "win" ? 1 : 3;
+  const run = newRun(depth, SHOT_SEED, 1);
+  state.run = run; state.depth = depth;
+  // Walk the true solution route start -> shrine A -> shrine B, revealing
+  // as we go, so the parchment map honestly shows a filled-in journey.
+  const leg = (from, to) => {
+    const f = bfsField(run.cells, run.cols, run.rows, from.x, from.y, null);
+    return pathFromParents(f.parent, from.x, from.y, to.x, to.y) || [from];
+  };
+  const routeA = leg(run.start, run.shrines[0]);
+  const routeB = leg(run.shrines[0], run.shrines[1]);
+  const routeC = leg(run.shrines[1], run.exit);
+  const walkRoute = (route, upto) => {
+    const n = Math.floor(route.length * upto);
+    for (let i = 0; i <= n && i < route.length; i++) {
+      revealAround(run, route[i].x + 0.5, route[i].y + 0.5);
+      run.trail.push(route[i]);
+    }
+    return route[Math.min(n, route.length - 1)];
+  };
+  // Late-round journey: Ember -> Tide -> Rose lit, then honest detours
+  // to runes, keys and braziers until the map is mostly inked in.
+  const lateJourney = targetPct => {
+    let at = walkRoute(leg(run.start, run.shrines[0]), 1);
+    at = walkRoute(leg(run.shrines[0], run.shrines[1]), 1);
+    at = walkRoute(leg(run.shrines[1], run.shrines[3]), 1);
+    for (const spot of [...run.runes, ...run.keys, ...run.braziers]) {
+      if (exploredPct(run) >= targetPct) break;
+      at = walkRoute(leg(at, spot), 1);
+    }
+    return at;
+  };
+  const lightThree = () => {
+    [0, 1, 3].forEach(i => { run.shrines[i].lit = true; });
+    run.blessings = [0, 1, 3].map(i => run.shrines[i].kind.kind);
+    run.runeDouble = true;   // Rose blessing in force
+    run.scoreBonus = 200;    // doubled runes gathered since
+  };
+  if (kind === "play") {
+    let at = lateJourney(83);
+    lightThree();
+    // End the pose at a closed brass gate, key in hand, route dotted
+    // through it toward the one cold shrine (Star).
+    const gate = [...run.gates].sort((a, b) => a.ay - b.ay)[0];
+    run.shotGate = gate;
+    at = walkRoute(leg(at, { x: gate.ax, y: gate.ay }), 1);
+    run.lastCell = key2(at.x, at.y);
+    run.px = at.x + 0.5; run.py = at.y + 0.5;
+    run.facing = 1; run.moving = true; run.walkPhase = 2.1;
+    run.time = 356; run.steps = 412; run.oil = 57;
+    run.runes.slice(0, 8).forEach(r => { r.got = true; });
+    run.runesGot = 8; run.keysHeld = 1;
+    run.keys.slice(0, 2).forEach(k => { k.got = true; });
+    run.braziers.slice(0, 2).forEach(b => { b.used = true; });
+    run.path = leg(at, run.shrines[2]).slice(1, 10);
+    const rose = run.shrines[3];
+    run.popups.push({ x: rose.x + 0.5, y: rose.y + 0.5, text: "ROSE BLESSING · RUNES ×2", color: rose.kind.color, age: 0.35 });
+    run.message = "Shrine of Roses burns again — 1 shrine still cold · runes worth double";
+    run.messageT = 4;
+    state.screen = "play";
+  } else if (kind === "map") {
+    let at = lateJourney(91);
+    lightThree();
+    // Finish near the sleeping exit gate, parchment almost fully inked.
+    at = walkRoute(leg(at, run.exit), 0.9);
+    run.lastCell = key2(at.x, at.y);
+    run.px = at.x + 0.5; run.py = at.y + 0.5;
+    run.time = 389; run.steps = 468; run.oil = 52;
+    run.runes.slice(0, 9).forEach(r => { r.got = true; });
+    run.runesGot = 9; run.keysHeld = 1;
+    run.keys.slice(0, 2).forEach(k => { k.got = true; });
+    run.braziers.slice(0, 2).forEach(b => { b.used = true; });
+    state.screen = "map";
+  } else if (kind === "win") {
+    walkRoute(routeA, 1);
+    walkRoute(routeB, 1);
+    const routeD = leg(run.shrines[1], run.shrines[2]);
+    const routeE = leg(run.shrines[2], run.exit);
+    walkRoute(routeD, 1);
+    walkRoute(routeE, 1);
+    run.shrines.forEach(s => { s.lit = true; });
+    run.blessings = run.shrines.map(s => s.kind.kind);
+    run.px = run.exit.x + 0.5; run.py = run.exit.y + 0.5;
+    run.time = 168; run.steps = 287; run.oil = 47;
+    run.runes.slice(0, 7).forEach(r => { r.got = true; });
+    run.runesGot = 7; run.keysHeld = 0;
+    run.won = true; run.grade = "S";
+    run.finalScore = liveScore(run) + 500 + Math.round(run.oil) * 2;
+    state.screen = "win";
+  }
+}
+
+/* ---------------- main loop ---------------- */
+state.titleRun = makeTitleRun(SHOT ? SHOT_SEED : 20261212);
+if (SHOT) stageShot(SHOT);
+let lastStamp = performance.now();
+function frame(now) {
+  const dt = clamp((now - lastStamp) / 1000, 0, 0.05);
+  lastStamp = now;
+  if (!SHOT) state.t += dt;
+  state.buttons = [];
+  // Shot scenes are frozen poses: no simulation at all, or proximity
+  // pickups/gates would mutate the staged numbers (dt=0 still did).
+  if (state.screen === "play" && !SHOT) updatePlay(dt);
+  if (state.screen === "title") drawTitle(state.t);
+  else if (state.screen === "play") { drawPlay(state.t); if (state.overlay) drawOverlay(state.t); }
+  else if (state.screen === "map") drawMapScreen(state.t);
+  else if (state.screen === "win") drawWin(state.t);
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+// A tiny handle for automated play-tests (read-only state peek).
+window.__lanterndeep = { state, startRun, findPath, shrinesLit, exploredPct };
+</script>
+</body>
+</html>
